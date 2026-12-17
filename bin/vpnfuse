@@ -1,0 +1,51 @@
+#!/bin/sh
+# vpn-fuse control surface. Reads need no privileges; changes do.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+LIB=/Library/PrivilegedHelperTools/vpnfuse
+STATE="/Library/Application Support/VPNFuse/state.json"
+APPLY=/Library/PrivilegedHelperTools/com.vpnfuse.apply
+
+usage() {
+	cat <<'EOF'
+usage: vpnfuse <command>
+
+  status                 show armed / paused / off and known endpoints
+  on                     enforce the switch
+  off                    stop enforcing (direct internet allowed)
+  pause <minutes>        allow direct internet for a while, then enforce again
+  resume                 end a pause now
+  endpoint <ip:port>     add one VPN server endpoint (/udp for UDP)
+  endpoint --clear       forget all endpoints
+  apply                  re-apply rules after editing state by hand
+
+Commands that change state need sudo.
+EOF
+}
+
+case "${1:-}" in
+status)
+	python3 "$LIB/statecli.py" --state "$STATE" status
+	;;
+apply)
+	exec sudo "$APPLY"
+	;;
+on|resume)
+	exec sudo "$APPLY" --state-cmd "$1" --flush-states
+	;;
+off)
+	exec sudo "$APPLY" --state-cmd off
+	;;
+pause)
+	[ $# -eq 2 ] || { usage; exit 2; }
+	exec sudo "$APPLY" --state-cmd pause "$2"
+	;;
+endpoint)
+	shift
+	exec sudo "$APPLY" --state-cmd endpoint "$@"
+	;;
+*)
+	usage
+	exit 2
+	;;
+esac

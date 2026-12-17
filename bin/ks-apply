@@ -1,0 +1,130 @@
+#!/bin/sh
+# Apply the kill-switch policy. Runs as root, takes no arguments.
+#
+# The system ruleset is never edited and is only reloaded when our anchor is not
+# attached yet: `pfctl -f` replaces the main ruleset, and macOS services insert
+# their anchors there at runtime. A periodic full reload would flush them.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+ANCHOR=com.vpnfuse
+SUPPORT="/Library/Application Support/VPNFuse"
+STATE="$SUPPORT/state.json"
+ANCHOR_FILE="$SUPPORT/pf.anchor"
+LAST_GOOD="$SUPPORT/pf.anchor.last"
+TOKEN_FILE="$SUPPORT/pf.token"
+LOCK="$SUPPORT/apply.lock"
+LIB_DIR="/Library/PrivilegedHelperTools/vpnfuse"
+LIB="$LIB_DIR/policy.py"
+SYSTEM_CONF=/etc/pf.conf
+WORK=$(mktemp /tmp/vpnfuse.XXXXXX) || exit 1
+RULESET=$(mktemp /tmp/vpnfuse.ruleset.XXXXXX) || exit 1
+trap 'rm -f "$WORK" "$RULESET"; rmdir "$LOCK" 2>/dev/null || true' EXIT INT TERM
+
+# `vpnfuse` runs state changes through here so one sudo call covers both the
+# state edit and the apply.
+FLUSH=0
+if [ "${1:-}" = "--state-cmd" ]; then
+	shift
+	STATE_ARGS=""
+	for arg in "$@"; do
+		case "$arg" in
+		--flush-states) FLUSH=1 ;;
+		*) STATE_ARGS="$STATE_ARGS $arg" ;;
+		esac
+	done
+	# shellcheck disable=SC2086
+	python3 "$LIB_DIR/statecli.py" --state "$STATE" $STATE_ARGS || exit 1
+	set --
+fi
+
+if ! mkdir "$LOCK" 2>/dev/null; then
+	# Another apply is running; it will finish with the same inputs.
+	exit 0
+fi
+
+list_ifaces() {
+	ifconfig -l | tr ' ' '\n' | grep -E "$1" | tr '\n' ' '
+}
+
+PHYS=$(list_ifaces '^(en|eth)[0-9]+$')
+TUNS=$(list_ifaces '^utun[0-9]+$')
+# The local subnet is reachable only on this link and must stay usable (SSH to
+# a NAS, printers, screen sharing); it cannot carry traffic to the internet.
+LANS=$(python3 "$LIB" local-subnets --physical "$PHYS" 2>/dev/null || true)
+
+attached() {
+	pfctl -sr 2>/dev/null | grep -q "anchor \"$ANCHOR\""
+}
+
+# Refresh the allowed server before rendering: the user may switch VPN clients
+# and the stored address would otherwise block the new tunnel.
+python3 "$LIB_DIR/statecli.py" --state "$STATE" refresh-endpoint >/dev/null 2>&1 || true
+
+# Choose rules. Corruption must never introduce blocking that did not exist:
+# fall back to the last anchor that rendered, and only use the deny-all
+# emergency when no policy has ever rendered on this machine.
+if python3 "$LIB" render --state "$STATE" --physical "$PHYS" --tunnels "$TUNS" --lan "$LANS" >"$WORK" 2>/dev/null; then
+	:
+elif [ -s "$LAST_GOOD" ]; then
+	echo "state unreadable; keeping the last applied policy" >&2
+	cp "$LAST_GOOD" "$WORK"
+else
+	python3 "$LIB" render --emergency --state "$STATE" --physical "$PHYS" --tunnels "$TUNS" >"$WORK" || {
+		echo "cannot render even an emergency policy" >&2
+		exit 1
+	}
+fi
+
+# Refuse to publish rules that disagree with the state they came from.
+python3 "$LIB" check --state "$STATE" --rules "$WORK" || exit 1
+
+mv "$WORK" "$ANCHOR_FILE"
+chown root:wheel "$ANCHOR_FILE"
+chmod 0644 "$ANCHOR_FILE"
+
+if attached; then
+	pfctl -a "$ANCHOR" -f "$ANCHOR_FILE"
+else
+	cat "$SYSTEM_CONF" >"$RULESET"
+	{
+		printf '\n# vpn-fuse\n'
+		printf 'anchor "%s"\n' "$ANCHOR"
+		printf 'load anchor "%s" from "%s"\n' "$ANCHOR" "$ANCHOR_FILE"
+	} >>"$RULESET"
+	pfctl -n -f "$RULESET" || { echo "generated ruleset does not validate" >&2; exit 1; }
+	pfctl -f "$RULESET" || { echo "pf refused the generated ruleset" >&2; exit 1; }
+fi
+
+if [ ! -s "$TOKEN_FILE" ]; then
+	token=$(pfctl -E 2>/dev/null | awk '/Token/{print $NF}' | tr -d ' ')
+	[ -n "$token" ] && printf '%s\n' "$token" >"$TOKEN_FILE"
+fi
+
+attached || { echo "anchor is not attached to the main ruleset" >&2; exit 1; }
+pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -q . || { echo "anchor is empty after apply" >&2; exit 1; }
+
+cp "$ANCHOR_FILE" "$LAST_GOOD"
+chown root:wheel "$LAST_GOOD"
+chmod 0644 "$LAST_GOOD"
+
+# Arming must not leave a live tunnel without a path: if the default route is
+# a tunnel and nothing loads, the rules just cut the VPN itself. Disarm instead.
+if [ "$FLUSH" = "1" ]; then
+	DEFAULT_NOW=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
+	case "$DEFAULT_NOW" in
+	utun*)
+		if ! curl -fsS -m 6 -o /dev/null https://example.com 2>/dev/null; then
+			python3 "$LIB_DIR/statecli.py" --state "$STATE" off >/dev/null 2>&1 || true
+			pfctl -a "$ANCHOR" -F rules 2>/dev/null || true
+			pfctl -f /etc/pf.conf 2>/dev/null || true
+			echo "armed switch broke the live tunnel; disarmed" >&2
+		fi
+		;;
+	esac
+fi
+
+# States created before enforcement would keep an old connection alive.
+if [ "$FLUSH" = "1" ]; then
+	pfctl -F states >/dev/null 2>&1 || true
+fi

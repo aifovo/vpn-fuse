@@ -1,0 +1,354 @@
+"""Policy for the macOS kill switch: state validation and pf anchor rendering.
+
+Pure functions only. Anything that touches the system lives in bin/ks-apply.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+MODES = ("always", "after_connect")
+ANCHOR_NAME = "com.vpnfuse"
+ANCHOR_PATH = "/Library/Application Support/VPNFuse/pf.anchor"
+STATE_PATH = "/Library/Application Support/VPNFuse/state.json"
+
+_ENDPOINT = re.compile(r"^(?P<host>\d{1,3}(?:\.\d{1,3}){3}):(?P<port>\d{1,5})(?:/(?P<proto>tcp|udp))?$")
+
+
+class StateError(ValueError):
+    """State file is unusable; the caller must fail closed."""
+
+
+@dataclass
+class State:
+    mode: str = "always"
+    armed: bool = True
+    paused_until: float = 0.0
+    endpoints: list[str] = field(default_factory=list)
+    lan_cidrs: list[str] = field(default_factory=list)
+
+    def paused(self, now: float) -> bool:
+        return self.paused_until > now
+
+    def enforcing(self, now: float) -> bool:
+        """Whether rules must block direct egress right now."""
+        if not self.armed:
+            return False
+        return not self.paused(now)
+
+
+def _cidr(value: str) -> str:
+    try:
+        net = ipaddress.ip_network(value, strict=False)
+    except ValueError as exc:
+        raise StateError(f"invalid CIDR: {value}") from exc
+    return str(net)
+
+
+def _endpoint(value: str):
+    match = _ENDPOINT.match(value)
+    if not match:
+        raise StateError(f"invalid endpoint: {value}")
+    host = ipaddress.ip_address(match.group("host"))
+    port = int(match.group("port"))
+    if not 0 < port < 65536:
+        raise StateError(f"invalid port: {value}")
+    proto = match.group("proto") or "tcp"
+    return host, port, proto
+
+
+def parse(raw: str) -> State:
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise StateError("state is not valid JSON") from exc
+    if not isinstance(data, dict):
+        raise StateError("state must be an object")
+
+    unknown = set(data) - {"version", "mode", "armed", "paused_until", "endpoints", "lan_cidrs"}
+    if unknown:
+        raise StateError(f"unknown keys: {sorted(unknown)}")
+    if data.get("version") != 1:
+        raise StateError("unsupported state version")
+
+    mode = data.get("mode", "always")
+    if mode not in MODES:
+        raise StateError(f"unknown mode: {mode}")
+
+    endpoints = data.get("endpoints", [])
+    if not isinstance(endpoints, list):
+        raise StateError("endpoints must be a list")
+    for value in endpoints:
+        _endpoint(value)
+
+    lan = data.get("lan_cidrs", [])
+    if not isinstance(lan, list):
+        raise StateError("lan_cidrs must be a list")
+
+    return State(
+        mode=mode,
+        armed=bool(data.get("armed", True)),
+        paused_until=float(data.get("paused_until", 0.0)),
+        endpoints=list(endpoints),
+        lan_cidrs=[_cidr(value) for value in lan],
+    )
+
+
+def load(path: str = STATE_PATH) -> State:
+    try:
+        return parse(Path(path).read_text())
+    except OSError as exc:
+        raise StateError(f"cannot read state: {exc}") from exc
+
+
+def detect_endpoints(text: str) -> list[str]:
+    """Pick VPN server endpoints from an `lsof -nP -iTCP` dump.
+
+    A tunnel may be owned by root or by a user-level app extension, so the
+    address itself must be allowed. The server normally holds several sockets
+    and prefers 443, while a direct site connection is a single socket on an
+    arbitrary port.
+    """
+    counts: dict[str, int] = {}
+    for line in text.splitlines():
+        if "->" not in line or "ESTABLISHED" not in line:
+            continue
+        remote = line.split("->", 1)[1].split()[0]
+        if ":" not in remote:
+            continue
+        host, _, port = remote.rpartition(":")
+        if not host or host.startswith(("127.", "10.", "192.168.", "169.254.")):
+            continue
+        if host.startswith("172."):
+            try:
+                second = int(host.split(".")[1])
+            except (IndexError, ValueError):
+                continue
+            if 16 <= second <= 31:
+                continue
+        if ":" in host:
+            continue
+        try:
+            if not 0 < int(port) < 65536:
+                continue
+        except ValueError:
+            continue
+        counts[remote] = counts.get(remote, 0) + 1
+
+    if not counts:
+        return []
+    favourites = [ep for ep in counts if ep.endswith(":443")]
+    pool = favourites or list(counts)
+    best = max(pool, key=lambda ep: counts[ep])
+    if counts[best] < 2 and not favourites:
+        return []
+    return [best]
+
+
+def parse_ifconfig(text: str) -> list[str]:
+    """Return the directly connected IPv4 subnets of one interface dump."""
+    subnets: list[str] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if "inet " not in line or "netmask" not in parts:
+            continue
+        try:
+            address = parts[parts.index("inet") + 1]
+            mask = parts[parts.index("netmask") + 1]
+        except (ValueError, IndexError):
+            continue
+        try:
+            if address.startswith("0."):
+                continue
+            if mask.startswith("0x"):
+                bits = bin(int(mask, 16)).count("1")
+                mask = str(bits)
+            net = ipaddress.IPv4Network(f"{address}/{mask}", strict=False)
+        except ValueError:
+            continue
+        subnets.append(str(net))
+    return subnets
+
+
+def local_subnets(physical: list[str]) -> list[str]:
+    """Subnets the machine is directly attached to; they never reach the internet."""
+    found: list[str] = []
+    for name in physical:
+        try:
+            text = subprocess.run(
+                ["ifconfig", name], capture_output=True, text=True, timeout=5
+            ).stdout
+        except Exception:
+            continue
+        found.extend(parse_ifconfig(text))
+    return found
+
+
+def render(state: State, now: float, physical: list[str], tunnels: list[str],
+           extra_lan: list[str] | None = None) -> str:
+    """Render the anchor. Every branch that cannot be evaluated fails closed.
+
+    The exception is a state with no known server: a switch that cannot be
+    satisfied must never be armed, because blocking without an allowed endpoint
+    also blocks DHCP, the VPN handshake and the local network.
+    """
+    physical = [name for name in physical if name]
+    if not physical:
+        raise StateError("no physical interface to protect")
+
+    lines = [
+        f"# generated by vpn-fuse; mode={state.mode}",
+        "set skip on lo0",
+    ]
+
+    if tunnels:
+        lines.append("pass out quick on { %s } all" % " ".join(tunnels))
+    lines.append("pass out quick on lo0 all")
+
+    enforcing = state.enforcing(now) and bool(state.endpoints)
+    if enforcing:
+        for value in state.endpoints:
+            host, port, proto = _endpoint(value)
+            lines.append(f"pass out quick inet proto {proto} to {host} port {port}")
+        allowed = list(dict.fromkeys(state.lan_cidrs + (extra_lan or [])))
+        for cidr in allowed:
+            lines.append(f"pass out quick inet to {cidr}")
+        # Some clients route part of the traffic through a root-owned helper;
+        # without this the switch blocks every site the client sends directly.
+        for name in physical:
+            lines.append(f"pass out quick on {name} all user root")
+        lines.extend(_dhcp_rules())
+        for name in physical:
+            lines.append(f"block drop out quick on {name} inet all")
+            # Reject rather than drop: a silent drop makes apps wait for the
+            # IPv6 timeout instead of falling back to IPv4 through the tunnel.
+            lines.append(f"block return out quick on {name} inet6 all")
+    else:
+        lines.append("pass out quick all")
+
+    return "\n".join(lines) + "\n"
+
+
+def _dhcp_rules() -> list[str]:
+    """Without these a blocked machine cannot renew its lease and loses its IP."""
+    return [
+        "pass out quick inet proto udp from any port 68 to any port 67",
+        "pass out quick inet proto udp from any port 67 to any port 68",
+        "pass out quick inet6 proto udp from any port 546 to any port 547",
+        "pass out quick inet6 proto udp from any port 547 to any port 546",
+        "pass out quick inet6 proto icmp6 icmp6-type { 133 134 135 136 }",
+    ]
+
+
+
+def status(state: State, now: float) -> str:
+    """Report only protection that actually exists.
+
+    `armed` without an endpoint renders a pass-all anchor, so claiming "armed"
+    there would promise a guarantee the filter does not provide.
+    """
+    if not state.armed:
+        return "off"
+    if state.paused(now):
+        return "paused"
+    if not state.endpoints:
+        return "off (no endpoint)"
+    return "armed"
+
+
+
+def emergency(physical: list[str], tunnels: list[str]) -> str:
+    """Rules used when the state cannot be read: deny direct egress, keep DHCP."""
+    lines = ["# emergency: state unreadable", "set skip on lo0"]
+    if tunnels:
+        lines.append("pass out quick on { %s } all" % " ".join(tunnels))
+    lines.append("pass out quick on lo0 all")
+    lines.extend(_dhcp_rules())
+    for name in physical:
+        lines.append(f"block drop out quick on {name} inet all")
+        lines.append(f"block return out quick on {name} inet6 all")
+    return "\n".join(lines) + "\n"
+
+
+def check(state_path: str, rules_path: str, now: float | None = None) -> None:
+    """Refuse rules that disagree with the state they were rendered for.
+
+    A state that is paused or has no endpoint legitimately passes everything,
+    so blocking rules are only consistent with a state that is enforcing.
+    """
+    import time as _time
+
+    try:
+        state = load(state_path)
+    except StateError:
+        return  # the applier already fell back to a previous policy
+    rules = Path(rules_path).read_text()
+    moment = _time.time() if now is None else now
+    enforcing = state.armed and bool(state.endpoints) and not state.paused(moment)
+    blocking = "block drop" in rules
+    if blocking and not enforcing:
+        raise StateError("refusing blocking rules for a non-enforcing state")
+    if enforcing and not blocking:
+        raise StateError("refusing to claim protection without blocking rules")
+
+
+def _main(argv: list[str]) -> int:
+    import argparse
+    import time
+
+    parser = argparse.ArgumentParser(prog="policy")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    render_cmd = sub.add_parser("render")
+    render_cmd.add_argument("--state", required=True)
+    render_cmd.add_argument("--physical", default="")
+    render_cmd.add_argument("--tunnels", default="")
+    render_cmd.add_argument("--lan", default="")
+    render_cmd.add_argument("--now", type=float, default=None)
+    render_cmd.add_argument("--emergency", action="store_true")
+
+    local_cmd = sub.add_parser("local-subnets")
+    local_cmd.add_argument("--physical", default="")
+
+    check_cmd = sub.add_parser("check")
+    check_cmd.add_argument("--state", required=True)
+    check_cmd.add_argument("--rules", required=True)
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "local-subnets":
+        print(" ".join(local_subnets(args.physical.split())))
+        return 0
+
+    if args.cmd == "check":
+        try:
+            check(args.state, args.rules, args.now if hasattr(args, "now") else None)
+        except StateError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        return 0
+
+    physical = args.physical.split()
+    tunnels = args.tunnels.split()
+    if args.emergency:
+        sys.stdout.write(emergency(physical, tunnels))
+        return 0
+    try:
+        current = load(args.state)
+    except StateError:
+        sys.stdout.write(emergency(physical, tunnels))
+        return 0
+    now = args.now if args.now is not None else time.time()
+    sys.stdout.write(render(current, now, physical, tunnels, args.lan.split()))
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(_main(sys.argv[1:]))
