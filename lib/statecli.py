@@ -39,19 +39,31 @@ def _write(path: Path, state: policy.State) -> None:
     os.replace(tmp, path)
 
 
+def parse_tunnel_routes(text: str) -> bool:
+    """True when a default or half-default route points at a tunnel interface."""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        destination, _gateway, _flags, interface = parts[:4]
+        if interface.startswith("utun") and destination in {
+            "default", "0/1", "128/1",
+            "0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1",
+        }:
+            return True
+    return False
+
+
 def tunnel_up() -> bool:
-    """True when the default route goes through a tunnel interface."""
+    """True when the default or half-default route goes through a tunnel."""
     try:
         out = subprocess.run(
-            ["route", "-n", "get", "default"],
+            ["/usr/sbin/netstat", "-rn", "-f", "inet"],
             capture_output=True, text=True, timeout=5,
         ).stdout
     except Exception:
         return False
-    for line in out.splitlines():
-        if "interface:" in line:
-            return line.split()[-1].startswith("utun")
-    return False
+    return parse_tunnel_routes(out)
 
 
 def report(state: policy.State, now: float) -> str:

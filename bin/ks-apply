@@ -64,7 +64,7 @@ python3 "$LIB_DIR/statecli.py" --state "$STATE" refresh-endpoint >/dev/null 2>&1
 # Choose rules. Corruption must never introduce blocking that did not exist:
 # fall back to the last anchor that rendered, and only use the deny-all
 # emergency when no policy has ever rendered on this machine.
-if python3 "$LIB" render --state "$STATE" --physical "$PHYS" --tunnels "$TUNS" --lan "$LANS" >"$WORK" 2>/dev/null; then
+if python3 "$LIB" render --state "$STATE" --physical "$PHYS" --tunnels "$TUNS" --lan "$LANS" --split-routes >"$WORK" 2>/dev/null; then
 	:
 elif [ -s "$LAST_GOOD" ]; then
 	echo "state unreadable; keeping the last applied policy" >&2

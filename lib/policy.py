@@ -190,8 +190,65 @@ def local_subnets(physical: list[str]) -> list[str]:
     return found
 
 
+def _route_network(destination: str) -> str | None:
+    """Normalize a netstat IPv4 route destination; reject default/broad routes."""
+    if "/" not in destination:
+        return None
+    address, _, prefix = destination.partition("/")
+    octets = address.split(".")
+    if len(octets) > 4:
+        return None
+    try:
+        numbers = [int(part) for part in octets]
+    except ValueError:
+        return None
+    if any(not 0 <= number <= 255 for number in numbers):
+        return None
+    padded = ".".join(str(number) for number in numbers + [0] * (4 - len(numbers)))
+    try:
+        network = ipaddress.ip_network(f"{padded}/{prefix}", strict=False)
+    except ValueError:
+        return None
+    if network.version != 4 or network.prefixlen <= 1:
+        return None
+    return str(network)
+
+
+def parse_routes(text: str, physical: list[str]) -> list[str]:
+    """Return specific gateway routes on physical interfaces.
+
+    Split-tunneling VPN clients install these routes so selected destinations
+    bypass the tunnel. The default route and broad /0, /1 routes stay blocked.
+    """
+    allowed = set(physical)
+    found: list[str] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        destination, _gateway, flags, interface = parts[:4]
+        if interface not in allowed or "G" not in flags or destination == "default":
+            continue
+        network = _route_network(destination)
+        if network is not None and network not in found:
+            found.append(network)
+    return found
+
+
+def split_routes(physical: list[str]) -> list[str]:
+    try:
+        text = subprocess.run(
+            ["/usr/sbin/netstat", "-rn", "-f", "inet"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except Exception:
+        return []
+    return parse_routes(text, physical)
+
+
 def render(state: State, now: float, physical: list[str], tunnels: list[str],
-           extra_lan: list[str] | None = None) -> str:
+           extra_lan: list[str] | None = None,
+           split_cidrs: list[str] | None = None) -> str:
     """Render the anchor. Every branch that cannot be evaluated fails closed.
 
     The exception is a state with no known server: a switch that cannot be
@@ -207,11 +264,23 @@ def render(state: State, now: float, physical: list[str], tunnels: list[str],
         "set skip on lo0",
     ]
 
+    enforcing = state.enforcing(now) and bool(state.endpoints)
+    split = list(dict.fromkeys(split_cidrs or [])) if enforcing else []
+    if split:
+        lines.append("table <vpnfuse_split> { \\")
+        for index in range(0, len(split), 8):
+            chunk = ", ".join(split[index:index + 8])
+            if index + 8 < len(split):
+                chunk += ","
+            lines.append(f"  {chunk} \\")
+        lines.append("}")
+    else:
+        lines.append("table <vpnfuse_split> { }")
+
     if tunnels:
         lines.append("pass out quick on { %s } all" % " ".join(tunnels))
     lines.append("pass out quick on lo0 all")
 
-    enforcing = state.enforcing(now) and bool(state.endpoints)
     if enforcing:
         for value in state.endpoints:
             host, port, proto = _endpoint(value)
@@ -223,6 +292,9 @@ def render(state: State, now: float, physical: list[str], tunnels: list[str],
         # without this the switch blocks every site the client sends directly.
         for name in physical:
             lines.append(f"pass out quick on {name} all user root")
+        if split:
+            for name in physical:
+                lines.append(f"pass out quick on {name} inet to <vpnfuse_split>")
         lines.extend(_dhcp_rules())
         for name in physical:
             lines.append(f"block drop out quick on {name} inet all")
@@ -309,6 +381,7 @@ def _main(argv: list[str]) -> int:
     render_cmd.add_argument("--physical", default="")
     render_cmd.add_argument("--tunnels", default="")
     render_cmd.add_argument("--lan", default="")
+    render_cmd.add_argument("--split-routes", action="store_true")
     render_cmd.add_argument("--now", type=float, default=None)
     render_cmd.add_argument("--emergency", action="store_true")
 
@@ -344,7 +417,8 @@ def _main(argv: list[str]) -> int:
         sys.stdout.write(emergency(physical, tunnels))
         return 0
     now = args.now if args.now is not None else time.time()
-    sys.stdout.write(render(current, now, physical, tunnels, args.lan.split()))
+    split_cidrs = split_routes(physical) if args.split_routes else []
+    sys.stdout.write(render(current, now, physical, tunnels, args.lan.split(), split_cidrs))
     return 0
 
 

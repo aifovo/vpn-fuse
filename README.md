@@ -38,11 +38,16 @@ While protection is on, outgoing traffic on physical interfaces is limited to:
 - tunnel interfaces (`utun*`) and loopback;
 - the VPN server address, refreshed automatically from the live connection;
 - the local subnet, DHCP and IPv6 neighbour discovery;
+- destinations with a specific split-tunnel route through a physical interface;
 - processes running as `root`, which some clients use for their own direct
   routing rules.
 
 Everything else is blocked. IPv4 is dropped; IPv6 is rejected, so applications
 fall back to IPv4 immediately instead of waiting for a timeout.
+
+Split-tunnel destinations stay reachable directly when the VPN drops. If you
+need the kill switch to cover them too, turn split tunneling off in your VPN
+client.
 
 When the VPN drops, macOS can send traffic over the physical interface. With
 protection on, ordinary apps lose internet access until the tunnel returns.
@@ -61,7 +66,7 @@ available. Client helpers running as `root` can still use direct routes.
 If Command Line Tools are missing, run `xcode-select --install` and wait for
 Apple's installer to finish.
 
-For a release, download and unpack `VPNFuse-0.1.0.zip`. If you cloned the
+For a release, download and unpack `VPNFuse-0.1.1.zip`. If you cloned the
 source repository instead, use the checkout folder. Open Terminal in that
 folder and run:
 
@@ -165,4 +170,4 @@ See [SECURITY.md](SECURITY.md).
 
 ## License
 
-[MIT](LICENSE) © 2026 aifovo
+[MIT](LICENSE) © 2026 Alex V (aifovo)

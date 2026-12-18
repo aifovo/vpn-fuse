@@ -44,6 +44,13 @@ cleanup_legacy() {
 
 cleanup_legacy
 
+tunnel_route() {
+	netstat -rn -f inet 2>/dev/null | awk '
+		($1 == "default" || $1 == "0/1" || $1 == "128/1" || $1 == "0.0.0.0/0" || $1 == "0.0.0.0/1" || $1 == "128.0.0.0/1") && $4 ~ /^utun/ { found = 1 }
+		END { exit(found ? 0 : 1) }
+	'
+}
+
 rollback() {
 	echo "rollback: $*" >&2
 	# Unblock first: every later step may fail, and the machine must already be
@@ -151,7 +158,7 @@ if command -v swiftc >/dev/null 2>&1; then
 	<key>CFBundleIdentifier</key><string>com.vpnfuse.menu</string>
 	<key>CFBundleExecutable</key><string>VPNFuse</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.1.0</string>
+	<key>CFBundleShortVersionString</key><string>0.1.1</string>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
 	<key>LSMultipleInstancesProhibited</key><true/>
@@ -266,18 +273,14 @@ if [ "$ARMED" = "yes" ]; then
 		rollback "armed install left $IFACE without an address"
 		exit 1
 	fi
-	DEFAULT_NOW=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
-	case "$DEFAULT_NOW" in
-	utun*)
+	if tunnel_route; then
 		if ! curl -fsS -m 8 -o /dev/null https://example.com 2>/dev/null; then
 			rollback "armed install left the machine without connectivity"
 			exit 1
 		fi
-		;;
-	*)
+	else
 		echo "note: VPN is not connected, so an armed switch leaves no internet until it connects." >&2
-		;;
-	esac
+	fi
 elif ! curl -fsS -m 8 -o /dev/null https://example.com 2>/dev/null; then
 	ADDRESS_OK=no
 	if [ -n "$IFACE" ] && ifconfig "$IFACE" 2>/dev/null | grep -q 'inet '; then

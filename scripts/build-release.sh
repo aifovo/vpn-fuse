@@ -4,7 +4,7 @@
 set -eu
 PATH=/usr/bin:/bin
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-VERSION=0.1.0
+VERSION=0.1.1
 DIST="$HERE/dist"
 ARCHIVE="VPNFuse-$VERSION.zip"
 
