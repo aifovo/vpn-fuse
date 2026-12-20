@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import plistlib
+import re
 import subprocess
 import sys
 import time
@@ -67,6 +69,106 @@ def tunnel_up() -> bool:
     return parse_tunnel_routes(out)
 
 
+def parse_extension_processes(text: str) -> list[tuple[str, str]]:
+    """(pid, executable) for user-installed Network Extension .appex processes."""
+    entries: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        pid, executable = parts
+        if not pid.isdigit():
+            continue
+        if ".appex/Contents/MacOS/" not in executable:
+            continue
+        if executable.startswith(("/System/", "/usr/")):
+            continue
+        entries.append((pid, executable))
+    return entries
+
+
+def parse_extension_pids(text: str) -> list[str]:
+    return [pid for pid, _executable in parse_extension_processes(text)]
+
+
+def parse_vpn_service_ids(text: str) -> list[str]:
+    service_ids: list[str] = []
+    for match in re.findall(
+        r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+        r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b", text,
+    ):
+        if match not in service_ids:
+            service_ids.append(match)
+    return service_ids
+
+
+def parse_provider_bundle_id(text: str) -> str | None:
+    match = re.search(r"^\s*NEProviderBundleIdentifier\s*:\s*(\S+)", text, re.M)
+    return match.group(1) if match else None
+
+
+def executable_bundle_id(executable: str) -> str:
+    info = Path(executable).parent.parent / "Info.plist"
+    try:
+        data = plistlib.loads(info.read_bytes())
+    except Exception:
+        return ""
+    value = data.get("CFBundleIdentifier")
+    return value if isinstance(value, str) else ""
+
+
+def network_extension_pids() -> tuple[list[str], bool]:
+    """PIDs of running VPN extensions from the system's VPN service list."""
+    try:
+        process_list = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,comm="],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        service_list = subprocess.run(
+            ["/usr/sbin/scutil", "--nc", "list"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except Exception:
+        return [], False
+    entries = parse_extension_processes(process_list)
+    service_ids = parse_vpn_service_ids(service_list)
+    if not service_ids:
+        return [pid for pid, _executable in entries], False
+    providers: set[str] = set()
+    for service_id in service_ids:
+        try:
+            shown = subprocess.run(
+                ["/usr/sbin/scutil", "--nc", "show", service_id],
+                capture_output=True, text=True, timeout=5,
+            ).stdout
+        except Exception:
+            continue
+        provider = parse_provider_bundle_id(shown)
+        if provider:
+            providers.add(provider)
+    if not providers:
+        return [pid for pid, _executable in entries], True
+    matched = [
+        pid for pid, executable in entries
+        if executable_bundle_id(executable) in providers
+    ]
+    return matched, True
+
+
+def lsof_endpoints(pids: list[str]) -> list[str]:
+    if pids:
+        args = ["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(pids), "-i"]
+    else:
+        args = ["/usr/sbin/lsof", "-nP", "-i"]
+    try:
+        dump = subprocess.run(
+            args, capture_output=True, text=True, timeout=10,
+        ).stdout
+    except Exception:
+        return []
+    return policy.detect_endpoints(dump)
+
+
 def report(state: policy.State, now: float) -> str:
     current = policy.status(state, now)
     if current == "armed" and not tunnel_up():
@@ -115,14 +217,17 @@ def main(argv: list[str]) -> int:
             current = policy.State()
         if not current.auto_endpoint:
             return 0
-        try:
-            dump = subprocess.run(
-                ["/usr/sbin/lsof", "-nP", "-i"],
-                capture_output=True, text=True, timeout=10,
-            ).stdout
-        except Exception:
-            dump = ""
-        found = policy.detect_endpoints(dump)
+        extension_pids, has_network_extensions = network_extension_pids()
+        if has_network_extensions:
+            # A configured VPN extension is idle/disconnected: do not overwrite
+            # its known server with an arbitrary browser connection.
+            if not extension_pids:
+                return 0
+            found = lsof_endpoints(extension_pids)
+            if not found:
+                return 0
+        else:
+            found = lsof_endpoints([])
         if not found:
             return 0
         if current.endpoints == found:
