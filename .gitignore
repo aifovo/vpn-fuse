@@ -5,3 +5,4 @@ __pycache__/
 # internal plans
 /docs/plans/
 dist/
+/SESSION-CONTEXT.md

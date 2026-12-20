@@ -1,0 +1,10 @@
+# Optional hook: install pre-commit (for example `brew install pre-commit`),
+# then run `pre-commit install`. The audit runs before every commit.
+repos:
+  - repo: local
+    hooks:
+      - id: check-repo
+        name: Audit what would be published
+        entry: scripts/check-repo.sh
+        language: system
+        pass_filenames: false
