@@ -7,6 +7,10 @@
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
+log_apply() {
+	printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >&2
+}
+
 ANCHOR=com.vpnfuse
 SUPPORT="/Library/Application Support/VPNFuse"
 STATE="$SUPPORT/state.json"
@@ -19,7 +23,8 @@ LIB="$LIB_DIR/policy.py"
 SYSTEM_CONF=/etc/pf.conf
 WORK=$(mktemp /tmp/vpnfuse.XXXXXX) || exit 1
 RULESET=$(mktemp /tmp/vpnfuse.ruleset.XXXXXX) || exit 1
-trap 'rm -f "$WORK" "$RULESET"; rmdir "$LOCK" 2>/dev/null || true' EXIT INT TERM
+trap 'rc=$?; rm -f "$WORK" "$RULESET"; rmdir "$LOCK" 2>/dev/null || true; if [ "$rc" -ne 0 ]; then log_apply "apply failed rc=$rc"; fi; exit "$rc"' EXIT
+trap 'exit 1' HUP INT TERM
 
 # `vpnfuse` runs state changes through here so one sudo call covers both the
 # state edit and the apply.
@@ -52,6 +57,7 @@ TUNS=$(list_ifaces '^utun[0-9]+$')
 # The local subnet is reachable only on this link and must stay usable (SSH to
 # a NAS, printers, screen sharing); it cannot carry traffic to the internet.
 LANS=$(python3 "$LIB" local-subnets --physical "$PHYS" 2>/dev/null || true)
+log_apply "apply start physical=[${PHYS}] tunnels=[${TUNS}] lan=[${LANS}]"
 
 attached() {
 	pfctl -sr 2>/dev/null | grep -q "anchor \"$ANCHOR\""
@@ -60,16 +66,20 @@ attached() {
 # Refresh the allowed server before rendering: the user may switch VPN clients
 # and the stored address would otherwise block the new tunnel.
 python3 "$LIB_DIR/statecli.py" --state "$STATE" refresh-endpoint >/dev/null 2>&1 || true
+STATUS_TEXT=$(python3 "$LIB_DIR/statecli.py" --state "$STATE" status 2>/dev/null | tr '\n' ' ' || true)
+log_apply "state=[${STATUS_TEXT}]"
 
 # Choose rules. Corruption must never introduce blocking that did not exist:
 # fall back to the last anchor that rendered, and only use the deny-all
 # emergency when no policy has ever rendered on this machine.
 if python3 "$LIB" render --state "$STATE" --physical "$PHYS" --tunnels "$TUNS" --lan "$LANS" --split-routes >"$WORK" 2>/dev/null; then
-	:
+	RENDER_SOURCE=current
 elif [ -s "$LAST_GOOD" ]; then
+	RENDER_SOURCE=last-good
 	echo "state unreadable; keeping the last applied policy" >&2
 	cp "$LAST_GOOD" "$WORK"
 else
+	RENDER_SOURCE=emergency
 	python3 "$LIB" render --emergency --state "$STATE" --physical "$PHYS" --tunnels "$TUNS" >"$WORK" || {
 		echo "cannot render even an emergency policy" >&2
 		exit 1
@@ -79,13 +89,21 @@ fi
 # Refuse to publish rules that disagree with the state they came from.
 python3 "$LIB" check --state "$STATE" --rules "$WORK" || exit 1
 
+SPLIT_COUNT=$(python3 -c 'import re, sys
+text = open(sys.argv[1]).read()
+block = text.split("table <vpnfuse_split> {", 1)[1].split("}", 1)[0] if "table <vpnfuse_split> {" in text else ""
+print(len(re.findall(r"[0-9]+(?:\.[0-9]+)+/[0-9]+", block)))' "$WORK" 2>/dev/null || echo '?')
+log_apply "policy rendered source=${RENDER_SOURCE} split_routes=${SPLIT_COUNT}"
+
 mv "$WORK" "$ANCHOR_FILE"
 chown root:wheel "$ANCHOR_FILE"
 chmod 0644 "$ANCHOR_FILE"
 
 if attached; then
+	APPLY_MODE=anchor
 	pfctl -a "$ANCHOR" -f "$ANCHOR_FILE"
 else
+	APPLY_MODE=reload
 	cat "$SYSTEM_CONF" >"$RULESET"
 	{
 		printf '\n# vpn-fuse\n'
@@ -95,6 +113,7 @@ else
 	pfctl -n -f "$RULESET" || { echo "generated ruleset does not validate" >&2; exit 1; }
 	pfctl -f "$RULESET" || { echo "pf refused the generated ruleset" >&2; exit 1; }
 fi
+log_apply "policy applied mode=${APPLY_MODE} split_routes=${SPLIT_COUNT}"
 
 if [ ! -s "$TOKEN_FILE" ]; then
 	token=$(pfctl -E 2>/dev/null | awk '/Token/{print $NF}' | tr -d ' ')

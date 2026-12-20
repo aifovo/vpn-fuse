@@ -242,7 +242,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     private func detectEndpoint() -> String? {
         // The tunnel holds several sockets to its server, so the most frequent
         // external peer is the server; a single RU Direct connection is a decoy.
-        let result = run("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:ESTABLISHED"])
+        let result = run("/usr/sbin/lsof", ["-nP", "-i"])
         var counts: [String: Int] = [:]
         for line in result.output.split(separator: "\n") {
             guard let arrow = line.range(of: "->") else { continue }

@@ -31,6 +31,7 @@ def _write(path: Path, state: policy.State) -> None:
         "paused_until": state.paused_until,
         "endpoints": state.endpoints,
         "lan_cidrs": state.lan_cidrs,
+        "auto_endpoint": state.auto_endpoint,
     }
     policy.parse(json.dumps(data))  # validate before touching the file
     tmp = path.with_suffix(".tmp")
@@ -109,8 +110,14 @@ def main(argv: list[str]) -> int:
 
     if args.cmd == "refresh-endpoint":
         try:
+            current = policy.load(str(path))
+        except policy.StateError:
+            current = policy.State()
+        if not current.auto_endpoint:
+            return 0
+        try:
             dump = subprocess.run(
-                ["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"],
+                ["/usr/sbin/lsof", "-nP", "-i"],
                 capture_output=True, text=True, timeout=10,
             ).stdout
         except Exception:
@@ -118,14 +125,10 @@ def main(argv: list[str]) -> int:
         found = policy.detect_endpoints(dump)
         if not found:
             return 0
-        try:
-            state = policy.load(str(path))
-        except policy.StateError:
-            state = policy.State()
-        if state.endpoints == found:
+        if current.endpoints == found:
             return 0
-        state.endpoints = found
-        _write(path, state)
+        current.endpoints = found
+        _write(path, current)
         print(f"endpoint {found[0]}", file=sys.stderr)
         return 0
 
@@ -149,6 +152,7 @@ def main(argv: list[str]) -> int:
         state.armed = True
         state.paused_until = time.time() + args.minutes * 60
     elif args.cmd == "endpoint":
+        state.auto_endpoint = False
         if args.clear:
             state.endpoints = []
         elif args.value:

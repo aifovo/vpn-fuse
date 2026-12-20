@@ -18,6 +18,7 @@ PLIST=/Library/LaunchDaemons/com.vpnfuse.apply.plist
 APP="/Applications/VPN Fuse.app"
 LEGACY_DIR="/Applications/VPN Fuse"
 SUDOERS=/etc/sudoers.d/vpnfuse
+NEWSYSLOG=/etc/newsyslog.d/com.vpnfuse.conf
 HERE=$(cd "$(dirname "$0")" && pwd)
 TARGET_USER="${SUDO_USER:-$(stat -f %Su /dev/console)}"
 CLI=/usr/local/bin/vpnfuse
@@ -60,6 +61,7 @@ rollback() {
 	launchctl bootout system "$PLIST" 2>/dev/null || true
 	killall VPNFuse 2>/dev/null || true
 	rm -f "$PLIST" "$PREFIX/com.vpnfuse.apply" "$SUDOERS" 2>/dev/null || true
+	rm -f "$NEWSYSLOG" 2>/dev/null || true
 	rm -rf "$APP" "$LEGACY_DIR" "/Applications/VPN Fuse Unload.app" "/Applications/Выгрузить VPN Fuse.app" "/Applications/Остановить VPN Fuse.app" 2>/dev/null || true
 	AGENT="/Users/$TARGET_USER/Library/LaunchAgents/com.vpnfuse.menu.plist"
 	if [ -f "$AGENT" ]; then
@@ -82,6 +84,7 @@ uninstall() {
 	killall VPNFuse 2>/dev/null || true
 	rm -rf "$APP" "$LEGACY_DIR" "/Applications/VPN Fuse Unload.app" "/Applications/Выгрузить VPN Fuse.app" "/Applications/Остановить VPN Fuse.app"
 	rm -f "$SUDOERS"
+	rm -f "$NEWSYSLOG"
 	rm -f "$PLIST" "$PREFIX/com.vpnfuse.apply" "$OLD_CLI" "$CLI"
 	rm -rf "$INSTALL_DIR"
 	if [ -s "$SUPPORT/pf.token" ]; then
@@ -134,6 +137,12 @@ sed "s#__ANCHOR__#$ANCHOR#" >"$PLIST" <<'PLIST'
 PLIST
 chown root:wheel "$PLIST"
 chmod 0644 "$PLIST"
+
+cat >"$NEWSYSLOG" <<'NEWSYSLOG'
+/var/log/com.vpnfuse.log root:wheel 640 3 512 * J
+NEWSYSLOG
+chown root:wheel "$NEWSYSLOG"
+chmod 0644 "$NEWSYSLOG"
 
 mkdir -p /usr/local/bin
 rm -f "$OLD_CLI"

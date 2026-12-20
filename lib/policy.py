@@ -32,6 +32,7 @@ class State:
     paused_until: float = 0.0
     endpoints: list[str] = field(default_factory=list)
     lan_cidrs: list[str] = field(default_factory=list)
+    auto_endpoint: bool = True
 
     def paused(self, now: float) -> bool:
         return self.paused_until > now
@@ -71,7 +72,7 @@ def parse(raw: str) -> State:
     if not isinstance(data, dict):
         raise StateError("state must be an object")
 
-    unknown = set(data) - {"version", "mode", "armed", "paused_until", "endpoints", "lan_cidrs"}
+    unknown = set(data) - {"version", "mode", "armed", "paused_until", "endpoints", "lan_cidrs", "auto_endpoint"}
     if unknown:
         raise StateError(f"unknown keys: {sorted(unknown)}")
     if data.get("version") != 1:
@@ -91,12 +92,17 @@ def parse(raw: str) -> State:
     if not isinstance(lan, list):
         raise StateError("lan_cidrs must be a list")
 
+    auto_endpoint = data.get("auto_endpoint", True)
+    if not isinstance(auto_endpoint, bool):
+        raise StateError("auto_endpoint must be a boolean")
+
     return State(
         mode=mode,
         armed=bool(data.get("armed", True)),
         paused_until=float(data.get("paused_until", 0.0)),
         endpoints=list(endpoints),
         lan_cidrs=[_cidr(value) for value in lan],
+        auto_endpoint=auto_endpoint,
     )
 
 
@@ -108,16 +114,18 @@ def load(path: str = STATE_PATH) -> State:
 
 
 def detect_endpoints(text: str) -> list[str]:
-    """Pick VPN server endpoints from an `lsof -nP -iTCP` dump.
+    """Pick VPN server endpoints from an `lsof -nP -i` dump (TCP and UDP).
 
     A tunnel may be owned by root or by a user-level app extension, so the
     address itself must be allowed. The server normally holds several sockets
     and prefers 443, while a direct site connection is a single socket on an
-    arbitrary port.
+    arbitrary port. A single connected UDP socket is still accepted when it is
+    the only candidate.
     """
     counts: dict[str, int] = {}
+    protocols: dict[str, str] = {}
     for line in text.splitlines():
-        if "->" not in line or "ESTABLISHED" not in line:
+        if "->" not in line:
             continue
         remote = line.split("->", 1)[1].split()[0]
         if ":" not in remote:
@@ -140,6 +148,8 @@ def detect_endpoints(text: str) -> list[str]:
         except ValueError:
             continue
         counts[remote] = counts.get(remote, 0) + 1
+        if " UDP " in line:
+            protocols[remote] = "udp"
 
     if not counts:
         return []
@@ -147,7 +157,8 @@ def detect_endpoints(text: str) -> list[str]:
     pool = favourites or list(counts)
     best = max(pool, key=lambda ep: counts[ep])
     if counts[best] < 2 and not favourites:
-        return []
+        if protocols.get(best) != "udp" or best.endswith(":53"):
+            return []
     return [best]
 
 
