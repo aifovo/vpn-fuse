@@ -126,23 +126,3 @@ pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -q . || { echo "anchor is empty after 
 cp "$ANCHOR_FILE" "$LAST_GOOD"
 chown root:wheel "$LAST_GOOD"
 chmod 0644 "$LAST_GOOD"
-
-# Arming must not leave a live tunnel without a path: if the default route is
-# a tunnel and nothing loads, the rules just cut the VPN itself. Disarm instead.
-if [ "$FLUSH" = "1" ]; then
-	DEFAULT_NOW=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
-	case "$DEFAULT_NOW" in
-	utun*)
-		if ! curl -fsS -4 -m 12 -o /dev/null https://example.com 2>/dev/null; then
-			python3 "$LIB_DIR/statecli.py" --state "$STATE" off >/dev/null 2>&1 || true
-			pfctl -a "$ANCHOR" -F rules 2>/dev/null || true
-			pfctl -f /etc/pf.conf 2>/dev/null || true
-			echo "armed switch broke the live tunnel; disarmed" >&2
-		fi
-		;;
-	esac
-fi
-
-# States created before enforcement would keep an old connection alive.
-# They are tied to the catch-all pass rule removed by arming, so a reload
-# drops them; a global flush would also cut the VPN tunnel itself.
