@@ -142,6 +142,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         autoDetectItem.target = self
         autoDetectItem.action = #selector(detectAuto)
         autoDetectItem.isEnabled = false
+        autoDetectItem.state = .off
         pendingLine.isHidden = true
         modeLine.isEnabled = false
         armItem.target = self
@@ -203,6 +204,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             armed = false
             stateLine.title = t("Состояние не читается", "State unreadable")
             modeLine.isHidden = true
+            autoDetectItem.state = .off
             hintLine.isHidden = false
             hintLine.title = t("Восстановите: sudo vpnfuse reset (см. README или root-лог)", "Recover with: sudo vpnfuse reset (see README or root log)")
             pendingLine.isHidden = true
@@ -252,6 +254,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         modeLine.title = currentMode == "auto"
             ? t("Режим: автоопределение", "Mode: automatic")
             : t("Режим: вручную", "Mode: manual")
+        autoDetectItem.state = currentMode == "auto" ? .on : .off
         statusItem.button?.image = armed ? armedIcon : disarmedIcon
         statusItem.button?.imagePosition = .imageOnly
         hintLine.isHidden = hasEndpoint && status != "armed (no tunnel)"
