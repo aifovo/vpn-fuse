@@ -6,3 +6,7 @@ __pycache__/
 /docs/plans/
 dist/
 /SESSION-CONTEXT.md
+
+# local-only tests and review state
+/.local-tests/
+/.impeccable/
