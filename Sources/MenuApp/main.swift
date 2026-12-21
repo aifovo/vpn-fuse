@@ -45,7 +45,7 @@ func announce(_ message: String) {
 }
 
 let aboutText = t(
-    "VPN Fuse\n\nПриложение защищает ваш реальный IP-адрес при обрыве VPN-соединения.\n\nЕсли VPN отключается, незащищённый трафик уходит в сеть напрямую, и внешние сервисы видят настоящий адрес. Пока защита включена, такие соединения блокируются до восстановления VPN.\n\nПриложение не заменяет VPN: оно не даёт трафику уйти мимо него.\n\n«Запускать при входе» запускает меню при входе в систему. «Включать защиту при входе» действует только при следующем входе и автоматически включает «Запускать при входе».\n\nАвтоопределение сервера работает только с проверенными подключёнными Network Extension VPN (app extension и system extension); остальным клиентам нужен сервер, заданный вручную.",
+    "VPN Fuse\n\nПриложение защищает ваш реальный IP-адрес при обрыве VPN-соединения.\n\nЕсли VPN отключается, незащищённый трафик уходит в сеть напрямую, и внешние сервисы видят настоящий адрес. Пока защита включена, такие соединения блокируются до восстановления VPN.\n\nПриложение не заменяет VPN: оно не даёт трафику уйти мимо него.\n\n«Автозагрузка» запускает меню при входе в систему. «Включать защиту при входе» действует только при следующем входе и автоматически включает «Автозагрузку».\n\nАвтоопределение сервера работает только с проверенными подключёнными Network Extension VPN (app extension и system extension); остальным клиентам нужен сервер, заданный вручную.",
     "VPN Fuse\n\nProtects your real IP address when the VPN connection drops.\n\nWhen the VPN disconnects, unprotected traffic goes straight to the network and external services see your real address. While protection is on, such connections are blocked until the VPN returns.\n\nThe app does not replace a VPN: it keeps traffic from leaving outside it.\n\nStart at login launches the menu when you log in. Turn protection on at login takes effect only at the next login and automatically enables Start at login.\n\nAutomatic server detection works only with verified connected Network Extension VPNs (app extensions and system extensions); other clients need a manually set server."
 )
 
@@ -340,7 +340,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let serverItem = NSMenuItem(title: t("Задать сервер…", "Set server…"), action: nil, keyEquivalent: "")
     private let autoDetectItem = NSMenuItem(title: t("Определять сервер автоматически", "Detect server automatically"), action: nil, keyEquivalent: "")
     private let toggleItem = NSMenuItem(title: t("Включить защиту", "Turn protection on"), action: nil, keyEquivalent: "")
-    private let startAtLoginItem = NSMenuItem(title: t("Запускать при входе", "Start at login"), action: nil, keyEquivalent: "")
+    private let startAtLoginItem = NSMenuItem(title: t("Автозагрузка", "Start at login"), action: nil, keyEquivalent: "")
     private let armAtLoginItem = NSMenuItem(title: t("Включать защиту при входе", "Turn protection on at login"), action: nil, keyEquivalent: "")
     private let aboutItem = NSMenuItem(title: t("О VPN Fuse…", "About VPN Fuse…"), action: nil, keyEquivalent: "")
     private let quitItem = NSMenuItem(title: t("Выход", "Quit"), action: nil, keyEquivalent: "")
@@ -372,15 +372,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let disarmedIcon = Controller.statusIcon("ShieldInactive")
     private let errorIcon = Controller.statusIcon("ShieldError")
 
-    private func setInfoTitle(_ item: NSMenuItem, _ text: String, bold: Bool = false, color: NSColor = .labelColor) {
+    private func setInfoTitle(_ item: NSMenuItem, _ text: String) {
+        item.attributedTitle = nil
         item.title = text
-        item.attributedTitle = NSAttributedString(
-            string: text,
-            attributes: [
-                .font: bold ? NSFont.systemFont(ofSize: 13, weight: .semibold) : NSFont.systemFont(ofSize: 13),
-                .foregroundColor: color,
-            ]
-        )
     }
 
     private func installEditMenu() {
@@ -476,9 +470,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         installEditMenu()
         loadLoginPrefs()
         menu.autoenablesItems = false
-        stateLine.isEnabled = true
-        hintLine.isEnabled = true
-        serverLine.isEnabled = true
+        stateLine.isEnabled = false
+        hintLine.isEnabled = false
+        serverLine.isEnabled = false
         stateLine.isHidden = false
         hintLine.isHidden = true
         serverLine.isHidden = false
@@ -613,8 +607,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyConfirmed = false
         setInfoTitle(
             stateLine,
-            kind == .unreadable ? t("Состояние не читается", "State unreadable") : t("Не удалось определить состояние", "Could not determine state"),
-            bold: true
+            kind == .unreadable ? t("Состояние не читается", "State unreadable") : t("Не удалось определить состояние", "Could not determine state")
         )
         let hint: String
         if kind == .unreadable {
@@ -628,9 +621,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 "Could not read VPN Fuse state. Check the installation or the VPN Fuse log."
             )
         }
-        setInfoTitle(hintLine, hint, color: .secondaryLabelColor)
+        setInfoTitle(hintLine, hint)
         hintLine.isHidden = false
-        setInfoTitle(serverLine, t("Сервер: недоступен", "Server: unavailable"), color: .labelColor)
+        setInfoTitle(serverLine, t("Сервер: недоступен", "Server: unavailable"))
         serverLine.isHidden = false
         serverLine.toolTip = nil
         serverLine.setAccessibilityLabel(t("Сервер: недоступен", "Server: unavailable"))
@@ -695,13 +688,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if hasEndpoint {
             let first = storedEndpoints[0]
             let suffix = storedEndpoints.count > 1 ? " (+\(storedEndpoints.count - 1))" : ""
-            setInfoTitle(serverLine, t("Сервер: ", "Server: ") + first + suffix, color: .labelColor)
+            setInfoTitle(serverLine, t("Сервер: ", "Server: ") + first + suffix)
             let fullList = t("Все серверы: ", "All servers: ") + storedEndpoints.joined(separator: ", ")
             serverLine.toolTip = fullList
             serverLine.setAccessibilityLabel(fullList)
             serverItem.title = t("Изменить сервер…", "Change server…")
         } else {
-            setInfoTitle(serverLine, t("Сервер не задан", "Server not set"), color: .labelColor)
+            setInfoTitle(serverLine, t("Сервер не задан", "Server not set"))
             serverLine.toolTip = nil
             serverLine.setAccessibilityLabel(t("Сервер не задан", "Server not set"))
             serverItem.title = t("Задать сервер…", "Set server…")
@@ -758,7 +751,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if !applyConfirmed {
-            setInfoTitle(stateLine, t("Правила не подтверждены", "Rules not confirmed"), bold: true)
+            setInfoTitle(stateLine, t("Правила не подтверждены", "Rules not confirmed"))
             hintText = t(
                 "Настройка сохранена, но применение не подтверждено. VPN Fuse повторит попытку; подробности в журнале.",
                 "The setting is saved, but apply is not confirmed. VPN Fuse will retry; see the log."
@@ -766,14 +759,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             accessibilityStateText = t("правила не подтверждены", "rules not confirmed")
             iconOverride = errorIcon
         } else {
-            setInfoTitle(stateLine, headerText, bold: true)
+            setInfoTitle(stateLine, headerText)
             accessibilityStateText = headerText
         }
         if startupArmFailure {
             let failure = t("Не удалось включить защиту при входе. Подробности в журнале.", "Could not turn protection on at login. See the log.")
             hintText = hintText.isEmpty ? failure : hintText + " " + failure
         }
-        setInfoTitle(hintLine, hintText, color: .secondaryLabelColor)
+        setInfoTitle(hintLine, hintText)
         hintLine.isHidden = hintText.isEmpty
         statusItem.button?.image = iconOverride ?? icon
         updateAccessibility()
@@ -851,8 +844,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         refresh()
         announce(launchAtLogin
-            ? t("Запуск при входе включён", "Start at login enabled")
-            : t("Запуск при входе выключен", "Start at login disabled"))
+            ? t("Автозагрузка включена", "Start at login enabled")
+            : t("Автозагрузка выключена", "Start at login disabled"))
     }
 
     @objc private func toggleArmAtLogin() {
@@ -996,7 +989,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func apply(_ args: [String], successMessage: String? = nil) {
         if pendingAction { return }
         pendingAction = true
-        setInfoTitle(stateLine, pendingText, bold: true)
+        setInfoTitle(stateLine, pendingText)
         accessibilityStateText = t("применяется", "applying")
         updateAccessibility()
         updateActionsEnabled()
@@ -1136,7 +1129,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
         } else {
             message = t(
-                "Защита останется включённой после выхода из меню. Выключить её можно командой sudo vpnfuse off или снова открыв VPN Fuse. Меню вернётся при входе, если включено «Запускать при входе».",
+                "Защита останется включённой после выхода из меню. Выключить её можно командой sudo vpnfuse off или снова открыв VPN Fuse. Меню вернётся при входе, если включена «Автозагрузка».",
                 "Protection will stay on after the menu quits. To turn it off, run sudo vpnfuse off or open VPN Fuse again. The menu returns at login if Start at login is on."
             )
         }
