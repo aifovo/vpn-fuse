@@ -129,8 +129,8 @@ def parse_provider_bundle_id(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def network_extension_pids() -> tuple[list[str], bool]:
-    """PIDs of running processes belonging to VPN apps from the system list."""
+def network_extension_pids() -> tuple[list[str], list[str], bool]:
+    """PIDs of running VPN extensions and their parent apps; service flag."""
     try:
         process_list = subprocess.run(
             ["/bin/ps", "-axo", "pid=,comm="],
@@ -141,11 +141,11 @@ def network_extension_pids() -> tuple[list[str], bool]:
             capture_output=True, text=True, timeout=5,
         ).stdout
     except Exception:
-        return [], False
+        return [], [], False
     entries = parse_all_processes(process_list)
     service_ids = parse_vpn_service_ids(service_list)
     if not service_ids:
-        return parse_extension_pids(process_list), False
+        return parse_extension_pids(process_list), [], False
     providers: set[str] = set()
     for service_id in service_ids:
         try:
@@ -159,7 +159,8 @@ def network_extension_pids() -> tuple[list[str], bool]:
         if provider:
             providers.add(provider)
     if not providers:
-        return parse_extension_pids(process_list), True
+        extensions = parse_extension_pids(process_list)
+        return extensions, [], True
     wanted_bundles: set[str] = set()
     for _pid, executable in entries:
         match = re.match(r"^(.*\.app)/Contents/", executable)
@@ -172,11 +173,16 @@ def network_extension_pids() -> tuple[list[str], bool]:
             for provider in providers
         ):
             wanted_bundles.add(bundle_path)
-    matched = [
-        pid for pid, executable in entries
+    matching = [
+        (pid, executable) for pid, executable in entries
         if any(executable.startswith(bundle + "/Contents/") for bundle in wanted_bundles)
     ]
-    return matched, True
+    extensions = [
+        pid for pid, executable in matching
+        if ".appex/Contents/MacOS/" in executable
+    ]
+    main = [pid for pid, _executable in matching if pid not in extensions]
+    return extensions, main, True
 
 
 def lsof_endpoints(pids: list[str], all_endpoints: bool = False) -> list[str]:
@@ -243,14 +249,20 @@ def main(argv: list[str]) -> int:
             current = policy.State()
         if not current.auto_endpoint:
             return 0
-        extension_pids, has_network_extensions = network_extension_pids()
+        extension_pids, app_pids, has_network_extensions = network_extension_pids()
         if has_network_extensions:
             # A configured VPN app is idle/disconnected: do not overwrite its
             # known endpoint with an arbitrary browser connection.
-            if not extension_pids:
-                return 0
-            found = lsof_endpoints(extension_pids, all_endpoints=True)
-            if not found:
+            server = lsof_endpoints(extension_pids) if extension_pids else []
+            control = lsof_endpoints(app_pids, all_endpoints=True) if app_pids else []
+            if server:
+                found = list(server)
+            elif control:
+                found = list(current.endpoints)
+                for endpoint in control:
+                    if endpoint not in found:
+                        found.append(endpoint)
+            else:
                 return 0
         else:
             found = lsof_endpoints([])
