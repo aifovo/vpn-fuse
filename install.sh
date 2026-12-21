@@ -193,7 +193,8 @@ if command -v swiftc >/dev/null 2>&1; then
 	if swiftc -O "$HERE/Sources/MenuApp/main.swift" -o "$BUILD/Contents/MacOS/VPNFuse" 2>/dev/null; then
 		RESOURCES="$HERE/Sources/MenuApp/Resources"
 		cp "$RESOURCES/AppIcon.icns" "$RESOURCES/ShieldActive.png" "$RESOURCES/ShieldActive@2x.png" \
-			"$RESOURCES/ShieldInactive.png" "$RESOURCES/ShieldInactive@2x.png" "$BUILD/Contents/Resources/"
+			"$RESOURCES/ShieldInactive.png" "$RESOURCES/ShieldInactive@2x.png" \
+			"$RESOURCES/ShieldError.png" "$RESOURCES/ShieldError@2x.png" "$BUILD/Contents/Resources/"
 		cat >"$BUILD/Contents/Info.plist" <<'INFO'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -247,16 +248,30 @@ if [ "$MENU_INSTALLED" = "yes" ] && [ -n "$TARGET_USER" ] && id "$TARGET_USER" >
 	USER_HOME=$(eval echo "~$TARGET_USER")
 	AGENT="$USER_HOME/Library/LaunchAgents/com.vpnfuse.menu.plist"
 	mkdir -p "$(dirname "$AGENT")"
-	cat >"$AGENT" <<AGENTPLIST
+	AGENT_EXISTS=false
+	RUNATLOAD=true
+	if [ -f "$AGENT" ]; then
+		AGENT_EXISTS=true
+		OLD_RUNATLOAD=$(/usr/libexec/PlistBuddy -c "Print :RunAtLoad" "$AGENT" 2>/dev/null || true)
+		if [ "$OLD_RUNATLOAD" = "false" ]; then RUNATLOAD=false; fi
+	fi
+	INSTALL_ID="$(date +%s)-$$"
+	if [ "$AGENT_EXISTS" = "true" ]; then
+		printf '{"upgrade": true, "install_id": "%s"}\n' "$INSTALL_ID" >"$SUPPORT/install-provenance.json"
+	else
+		printf '{"upgrade": false, "install_id": "%s"}\n' "$INSTALL_ID" >"$SUPPORT/install-provenance.json"
+	fi
+	chown root:wheel "$SUPPORT/install-provenance.json"
+	chmod 0644 "$SUPPORT/install-provenance.json"
+	sed "s#__RUNATLOAD__#$RUNATLOAD#" >"$AGENT" <<AGENTPLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>Label</key><string>com.vpnfuse.menu</string>
 	<key>ProgramArguments</key>
-	<array><string>$APP/Contents/MacOS/VPNFuse</string></array>
-	<key>RunAtLoad</key><true/>
-	<key>KeepAlive</key><true/>
+	<array><string>$APP/Contents/MacOS/VPNFuse</string><string>--login</string></array>
+	<key>RunAtLoad</key><__RUNATLOAD__/>
 	<key>ProcessType</key><string>Interactive</string>
 </dict>
 </plist>
@@ -279,6 +294,10 @@ esac
 # Stop an existing daemon before mutating installed files. The lock is held
 # only for the payload and released before the synchronous helper call.
 launchctl bootout system "$PLIST" 2>/dev/null || true
+if [ -n "$TARGET_USER" ] && id "$TARGET_USER" >/dev/null 2>&1; then
+	USER_AGENT="$(eval echo "~$TARGET_USER")/Library/LaunchAgents/com.vpnfuse.menu.plist"
+	launchctl bootout "gui/$(id -u "$TARGET_USER")" "$USER_AGENT" 2>/dev/null || true
+fi
 mkdir -p "$SUPPORT" "$INSTALL_DIR"
 chown root:wheel "$SUPPORT" "$INSTALL_DIR"
 chmod 755 "$SUPPORT" "$INSTALL_DIR"

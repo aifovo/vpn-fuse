@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -387,6 +388,34 @@ def probe_lsof_endpoints(pids: list[str], deadline: float | None = None) -> Prob
     return ProbeResult("ok", data="\n".join(endpoints))
 
 
+def _state_digest(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def apply_status_for(path: Path) -> tuple[bool, str, float]:
+    """Return whether the current desired state was confirmed applied."""
+    record = path.with_name("apply-status.json")
+    current = _state_digest(path)
+    if not current:
+        return False, "unknown", 0.0
+    try:
+        data = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False, "unknown", 0.0
+    if not isinstance(data, dict) or data.get("version") != 1:
+        return False, "unknown", 0.0
+    if data.get("state_digest") != current or data.get("outcome") not in ("ok", "error"):
+        return False, "unknown", 0.0
+    updated = data.get("updated_at", 0)
+    if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+        updated = 0.0
+    outcome = data["outcome"]
+    return outcome == "ok", outcome, float(updated)
+
+
 def report(state: policy.State, now: float) -> str:
     current = policy.status(state, now)
     if current == "armed" and not tunnel_up():
@@ -428,7 +457,7 @@ def lock_exec(path: Path, timeout: float, command: list[str]) -> int:
             except OSError:
                 pass
             proc.wait()
-            return 75
+            return 76
     finally:
         os.close(fd)
 
@@ -438,7 +467,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--state", default=policy.STATE_PATH)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status")
+    status_cmd = sub.add_parser("status")
+    status_cmd.add_argument("--json", action="store_true")
     sub.add_parser("mode")
     sub.add_parser("refresh-endpoint")
     sub.add_parser("on")
@@ -467,8 +497,27 @@ def main(argv: list[str]) -> int:
         try:
             state = policy.load(str(path))
         except policy.StateError as exc:
-            print(f"state unreadable: {exc}")
+            message = f"state unreadable: {exc}"
+            if args.json:
+                print(message, file=sys.stderr)
+                return 2
+            print(message)
             return 2
+        if args.json:
+            confirmed, outcome, updated = apply_status_for(path)
+            data = {
+                "schema": 1,
+                "status": report(state, time.time()),
+                "endpoints": list(state.endpoints),
+                "auto_endpoint": bool(state.auto_endpoint),
+                "paused_until": float(state.paused_until),
+                "armed": bool(state.armed),
+                "apply_confirmed": confirmed,
+                "apply_outcome": outcome,
+                "apply_updated_at": updated,
+            }
+            print(json.dumps(data, ensure_ascii=False))
+            return 0
         print(report(state, time.time()))
         for value in state.endpoints:
             print(value)

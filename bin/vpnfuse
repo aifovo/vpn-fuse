@@ -11,6 +11,7 @@ usage() {
 usage: vpnfuse <command>
 
   status                 show armed / paused / off and known endpoints
+  status --json          machine-readable snapshot for the menu
   on                     enforce the switch
   off                    stop enforcing (direct internet allowed)
   pause <minutes>        allow direct internet for a while, then enforce again
@@ -30,7 +31,8 @@ EOF
 
 case "${1:-}" in
 status)
-	python3 "$LIB/statecli.py" --state "$STATE" status
+	shift
+	python3 "$LIB/statecli.py" --state "$STATE" status "$@"
 	;;
 mode)
 	python3 "$LIB/statecli.py" --state "$STATE" mode

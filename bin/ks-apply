@@ -15,15 +15,60 @@ log_apply() {
 ANCHOR=com.vpnfuse
 SUPPORT="/Library/Application Support/VPNFuse"
 STATE="$SUPPORT/state.json"
+APPLY_STATUS="$SUPPORT/apply-status.json"
 ANCHOR_FILE="$SUPPORT/pf.anchor"
 LAST_GOOD="$SUPPORT/pf.anchor.last"
 TOKEN_FILE="$SUPPORT/pf.token"
 LIB_DIR="/Library/PrivilegedHelperTools/vpnfuse"
 LIB="$LIB_DIR/policy.py"
 SYSTEM_CONF=/etc/pf.conf
+
+write_apply_status() {
+	outcome=$1
+	python3 - "$STATE" "$APPLY_STATUS" "$outcome" <<'PY' 2>/dev/null || true
+import hashlib, json, os, sys, tempfile, time
+state_path, record_path, outcome = sys.argv[1:4]
+try:
+    digest = hashlib.sha256(open(state_path, "rb").read()).hexdigest()
+except OSError:
+    raise SystemExit(0)
+data = {
+    "version": 1,
+    "state_digest": digest,
+    "outcome": outcome,
+    "updated_at": time.time(),
+}
+fd, tmp = tempfile.mkstemp(
+    dir=os.path.dirname(record_path), prefix=".apply-status.", suffix=".tmp"
+)
+try:
+    os.fchmod(fd, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, record_path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+}
+
 WORK=$(mktemp /tmp/vpnfuse.XXXXXX) || exit 1
 RULESET=$(mktemp /tmp/vpnfuse.ruleset.XXXXXX) || exit 1
-trap 'rc=$?; rm -f "$WORK" "$RULESET"; if [ "$rc" -ne 0 ]; then log_apply "apply failed rc=$rc"; fi; exit "$rc"' EXIT
+APPLY_STARTED=0
+trap 'rc=$?; rm -f "$WORK" "$RULESET"; if [ "$rc" -ne 0 ]; then
+	if [ "${APPLY_STARTED:-0}" = "1" ]; then
+		write_apply_status error || true
+		log_apply "apply failed rc=$rc (unconfirmed)"
+		exit 76
+	fi
+	log_apply "apply failed rc=$rc"
+fi; exit "$rc"' EXIT
 trap 'exit 1' HUP INT TERM
 
 # One kernel lock covers state mutation through pf apply. The lock file is
@@ -49,9 +94,13 @@ if [ "${1:-}" = "--state-cmd" ]; then
 		esac
 	done
 	# shellcheck disable=SC2086
-	python3 "$LIB_DIR/statecli.py" --state "$STATE" $STATE_ARGS || exit 1
+	python3 "$LIB_DIR/statecli.py" --state "$STATE" $STATE_ARGS || {
+		rc=$?
+		exit "$rc"
+	}
 	set --
 fi
+APPLY_STARTED=1
 
 list_ifaces() {
 	ifconfig -l | tr ' ' '\n' | grep -E "$1" | tr '\n' ' '
@@ -138,3 +187,4 @@ pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -q . || { echo "anchor is empty after 
 cp "$ANCHOR_FILE" "$LAST_GOOD"
 chown root:wheel "$LAST_GOOD"
 chmod 0644 "$LAST_GOOD"
+write_apply_status ok || true
