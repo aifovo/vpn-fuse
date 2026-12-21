@@ -36,7 +36,9 @@ tunnel.
 While protection is on, outgoing traffic on physical interfaces is limited to:
 
 - tunnel interfaces (`utun*`) and loopback;
-- the VPN server address, refreshed automatically from the live connection;
+- the VPN server address: for a verified connected Network Extension VPN it
+  is refreshed automatically; for other clients (Amnezia-style root helpers,
+  legacy or unsigned clients) set it manually with `vpnfuse endpoint`;
 - the local subnet, DHCP and IPv6 neighbour discovery;
 - destinations with a specific split-tunnel route through a physical interface;
 - processes running as `root`, which some clients use for their own direct
@@ -77,8 +79,9 @@ vpnfuse status
 
 On a fresh install, protection starts off. Open **VPN Fuse** from Applications
 if it isn't already running. Connect your VPN before turning protection on.
-If detection fails, use **Change server…** to enter your VPN server address
-manually.
+For a verified Network Extension VPN the menu can detect the server with
+**Detect automatically**; if detection fails or you use another VPN client,
+use **Change server…** to enter the VPN server address manually.
 
 The installer places a privileged helper and a launchd job, adds an anchor to a
 copy of `/etc/pf.conf` (the system file is not edited) and builds the menu bar
@@ -96,28 +99,44 @@ sudo ./install.sh --uninstall
 
 The app shows a shield with a lightning bolt: filled when protection is on,
 outlined when it is off. The menu contains the action opposite to the current
-state, `Autostart`, `Change server…` and `About VPN Fuse…`.
+state, `Autostart`, `Detect automatically`, `Change server…` and
+`About VPN Fuse…`. The menu shows all stored endpoints and whether endpoint
+ownership is automatic or manual.
 
 - `Autostart` starts the app at login and arms the switch right after launch.
+- `Detect automatically` returns to automatic endpoint refresh. Automatic
+  detection works for verified connected Network Extension providers (app
+  extensions and system extensions); other clients use a manual endpoint.
 - `Quit` unloads the menu from memory; it comes back at the next login when
   autostart is on, or when the app is launched by hand.
 - Actions do not ask for a password: `/etc/sudoers.d/vpnfuse` allows exactly
-  arming, disarming and changing the server address.
+  arming, disarming and changing the server address. A process running as the
+  same logged-in user can invoke those same commands, so do not run untrusted
+  programs under your account while relying on the switch.
 
 When protection is on and no VPN is connected, the menu explains how to
-recover: connect the VPN or turn the switch off.
+recover: connect the VPN or turn the switch off. If the state file is
+unreadable, the menu says so and shows the recovery command `sudo vpnfuse reset`.
 
 ## CLI
 
 ```sh
 vpnfuse status          # armed / paused / off and known endpoints
+vpnfuse mode            # auto or manual endpoint ownership
 sudo vpnfuse on         # arm protection
 sudo vpnfuse off        # disarm
 sudo vpnfuse pause 15   # allow direct internet for 15 minutes
 sudo vpnfuse resume     # end a pause
 sudo vpnfuse endpoint 203.0.113.10:443
+sudo vpnfuse endpoint --replace 203.0.113.10:443
+sudo vpnfuse endpoint --auto   # return to automatic detection
+sudo vpnfuse endpoint --clear
+sudo vpnfuse reset      # reset unreadable state to safe off defaults
 sudo vpnfuse apply      # re-apply rules after editing state by hand
 ```
+
+Apply diagnostics from the root helper go to `/var/log/com.vpnfuse.log`
+(readable with `sudo tail /var/log/com.vpnfuse.log`).
 
 ## What is blocked
 
@@ -135,7 +154,10 @@ main ruleset is assembled from it on first apply. With protection on:
   check to `https://example.com`.
 - The app writes a local log to `~/Library/Logs/VPNFuse.log`: launch, state
   changes and action results. It is not sent anywhere.
-- Server detection reads local socket tables; nothing is uploaded.
+- The root helper writes apply diagnostics to `/var/log/com.vpnfuse.log`
+  (rotated locally via `newsyslog`); read it with `sudo`.
+- Server detection reads local socket tables and verifies provider code
+  signatures locally; nothing is uploaded.
 
 ## Cryptography
 
@@ -154,8 +176,12 @@ There are no servers, configurations or support services.
 
 - Protection depends on the `pf` rules being applied; a manual reload of
   `/etc/pf.conf` removes the anchor until the next apply.
-- The allowed server address is refreshed from live connections, so a client
-  that cannot connect at all must be started while protection is off.
+- Automatic server refresh is limited to verified connected Network Extension
+  providers. Amnezia-style root helpers, legacy VPN services and unsigned
+  clients need a manual endpoint (or rely on the existing `root` exception).
+  A client that cannot connect at all must be started while protection is off.
+- If `state.json` becomes unreadable, mutations fail closed and the menu shows
+  the recovery command `sudo vpnfuse reset`.
 - The tool does not manage VPN clients, profiles or subscriptions.
 
 ## Disclaimer

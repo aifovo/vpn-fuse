@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import re
 import subprocess
 import sys
@@ -18,7 +19,9 @@ ANCHOR_NAME = "com.vpnfuse"
 ANCHOR_PATH = "/Library/Application Support/VPNFuse/pf.anchor"
 STATE_PATH = "/Library/Application Support/VPNFuse/state.json"
 
-_ENDPOINT = re.compile(r"^(?P<host>\d{1,3}(?:\.\d{1,3}){3}):(?P<port>\d{1,5})(?:/(?P<proto>tcp|udp))?$")
+_ENDPOINT = re.compile(r"^(?P<host>\d{1,3}(?:\.\d{1,3}){3}):(?P<port>\d{1,5})(?:/(?P<proto>tcp|udp))?\Z")
+_MAX_ENDPOINTS = 64
+_MAX_LAN_CIDRS = 64
 
 
 class StateError(ValueError):
@@ -45,10 +48,14 @@ class State:
 
 
 def _cidr(value: str) -> str:
+    if not isinstance(value, str):
+        raise StateError("CIDR must be a string")
     try:
         net = ipaddress.ip_network(value, strict=False)
     except ValueError as exc:
         raise StateError(f"invalid CIDR: {value}") from exc
+    if net.version != 4 or net.prefixlen == 0:
+        raise StateError(f"invalid CIDR: {value}")
     return str(net)
 
 
@@ -56,7 +63,10 @@ def _endpoint(value: str):
     match = _ENDPOINT.match(value)
     if not match:
         raise StateError(f"invalid endpoint: {value}")
-    host = ipaddress.ip_address(match.group("host"))
+    try:
+        host = ipaddress.ip_address(match.group("host"))
+    except ValueError as exc:
+        raise StateError(f"invalid endpoint: {value}") from exc
     port = int(match.group("port"))
     if not 0 < port < 65536:
         raise StateError(f"invalid port: {value}")
@@ -75,31 +85,53 @@ def parse(raw: str) -> State:
     unknown = set(data) - {"version", "mode", "armed", "paused_until", "endpoints", "lan_cidrs", "auto_endpoint"}
     if unknown:
         raise StateError(f"unknown keys: {sorted(unknown)}")
-    if data.get("version") != 1:
+    version = data.get("version")
+    if type(version) is not int or version != 1:
         raise StateError("unsupported state version")
 
     mode = data.get("mode", "always")
-    if mode not in MODES:
+    if not isinstance(mode, str) or mode not in MODES:
         raise StateError(f"unknown mode: {mode}")
 
     endpoints = data.get("endpoints", [])
-    if not isinstance(endpoints, list):
-        raise StateError("endpoints must be a list")
+    if not isinstance(endpoints, list) or len(endpoints) > _MAX_ENDPOINTS:
+        raise StateError("endpoints must be a bounded list")
     for value in endpoints:
+        if not isinstance(value, str):
+            raise StateError("endpoint must be a string")
         _endpoint(value)
 
     lan = data.get("lan_cidrs", [])
-    if not isinstance(lan, list):
-        raise StateError("lan_cidrs must be a list")
+    if not isinstance(lan, list) or len(lan) > _MAX_LAN_CIDRS:
+        raise StateError("lan_cidrs must be a bounded list")
 
-    auto_endpoint = data.get("auto_endpoint", True)
-    if not isinstance(auto_endpoint, bool):
-        raise StateError("auto_endpoint must be a boolean")
+    armed = data.get("armed", True)
+    if not isinstance(armed, bool):
+        raise StateError("armed must be a boolean")
+
+    paused = data.get("paused_until", 0.0)
+    if isinstance(paused, bool) or not isinstance(paused, (int, float)):
+        raise StateError("paused_until must be a finite number")
+    try:
+        paused_value = float(paused)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise StateError("paused_until out of range") from exc
+    if not math.isfinite(paused_value):
+        raise StateError("paused_until must be a finite number")
+
+    if "auto_endpoint" in data:
+        auto_endpoint = data["auto_endpoint"]
+        if not isinstance(auto_endpoint, bool):
+            raise StateError("auto_endpoint must be a boolean")
+    else:
+        # 0.1.0 wrote no auto_endpoint field. A populated list was a manual
+        # endpoint there, so keep it manual instead of letting refresh replace it.
+        auto_endpoint = not endpoints
 
     return State(
         mode=mode,
-        armed=bool(data.get("armed", True)),
-        paused_until=float(data.get("paused_until", 0.0)),
+        armed=armed,
+        paused_until=paused_value,
         endpoints=list(endpoints),
         lan_cidrs=[_cidr(value) for value in lan],
         auto_endpoint=auto_endpoint,
@@ -108,15 +140,12 @@ def parse(raw: str) -> State:
 
 def load(path: str = STATE_PATH) -> State:
     try:
-        return parse(Path(path).read_text())
-    except OSError as exc:
+        return parse(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
         raise StateError(f"cannot read state: {exc}") from exc
 
 
-def _lsof_endpoint(line: str) -> tuple[str, str] | None:
-    if "->" not in line:
-        return None
-    remote = line.split("->", 1)[1].split()[0]
+def _external_remote(remote: str) -> str | None:
     if ":" not in remote:
         return None
     host, _, port = remote.rpartition(":")
@@ -129,59 +158,65 @@ def _lsof_endpoint(line: str) -> tuple[str, str] | None:
             return None
         if 16 <= second <= 31:
             return None
-    if ":" in host:
+    if host.startswith("[") or ":" in host:
         return None
     try:
         if not 0 < int(port) < 65536:
             return None
     except ValueError:
         return None
-    return remote, "udp" if " UDP " in line else "tcp"
+    return f"{host}:{port}"
+
+
+def parse_lsof_fields(text: str) -> list[tuple[str, str, str, str]]:
+    """Parse `lsof -F pPcn0` output into (pid, proto, remote, local) records."""
+    records: list[tuple[str, str, str, str]] = []
+    pid = ""
+    proto = ""
+    for field in text.split("\0"):
+        field = field.lstrip("\r\n")
+        if not field:
+            continue
+        tag, value = field[0], field[1:]
+        if tag == "p":
+            pid = value
+            proto = ""
+        elif tag == "f":
+            proto = ""
+        elif tag == "P":
+            proto = value.lower()
+        elif tag == "n":
+            if pid and proto in ("tcp", "udp") and "->" in value:
+                local, _, remote = value.partition("->")
+                clean = _external_remote(remote)
+                if clean is not None:
+                    records.append((pid, proto, clean, local))
+            proto = ""
+    return records
 
 
 def detect_endpoints(text: str) -> list[str]:
-    """Pick VPN server endpoints from an `lsof -nP -i` dump (TCP and UDP).
+    """Choose VPN server endpoint(s) from a scoped `lsof -F pPcn0` dump.
 
-    A tunnel may be owned by root or by a user-level app extension, so the
-    address itself must be allowed. The server normally holds several sockets
-    and prefers 443, while a direct site connection is a single socket on an
-    arbitrary port. A single connected UDP socket is still accepted when it is
-    the only candidate.
+    Only verified provider PIDs call this. UDP port 53 is never a candidate;
+    one remote may expose both TCP and UDP endpoints.
     """
     counts: dict[str, int] = {}
-    protocols: dict[str, str] = {}
-    for line in text.splitlines():
-        parsed = _lsof_endpoint(line)
-        if parsed is None:
+    protocols: dict[str, set[str]] = {}
+    for _pid, proto, remote, _local in parse_lsof_fields(text):
+        if proto == "udp" and remote.endswith(":53"):
             continue
-        remote, proto = parsed
         counts[remote] = counts.get(remote, 0) + 1
-        protocols[remote] = proto
-
+        protocols.setdefault(remote, set()).add(proto)
     if not counts:
         return []
-    favourites = [ep for ep in counts if ep.endswith(":443")]
-    pool = favourites or list(counts)
-    best = max(pool, key=lambda ep: counts[ep])
-    if counts[best] < 2 and not favourites:
-        if protocols.get(best) != "udp" or best.endswith(":53"):
-            return []
-    suffix = "/udp" if protocols.get(best) == "udp" else ""
-    return [best + suffix]
-
-
-def detect_all_endpoints(text: str) -> list[str]:
-    """All external TCP/UDP endpoints from a scoped `lsof` dump."""
-    found: list[str] = []
-    for line in text.splitlines():
-        parsed = _lsof_endpoint(line)
-        if parsed is None:
-            continue
-        remote, proto = parsed
-        endpoint = remote + ("/udp" if proto == "udp" else "")
-        if endpoint not in found:
-            found.append(endpoint)
-    return found
+    best = max(counts, key=lambda ep: counts[ep])
+    result: list[str] = []
+    if "tcp" in protocols[best]:
+        result.append(best)
+    if "udp" in protocols[best]:
+        result.append(best + "/udp")
+    return result
 
 
 def parse_ifconfig(text: str) -> list[str]:
@@ -223,11 +258,9 @@ def local_subnets(physical: list[str]) -> list[str]:
     return found
 
 
-def _route_network(destination: str) -> str | None:
+def _route_network(destination: str, flags: str) -> str | None:
     """Normalize a netstat IPv4 route destination; reject default/broad routes."""
-    if "/" not in destination:
-        return None
-    address, _, prefix = destination.partition("/")
+    address, slash, prefix = destination.partition("/")
     octets = address.split(".")
     if len(octets) > 4:
         return None
@@ -237,9 +270,22 @@ def _route_network(destination: str) -> str | None:
         return None
     if any(not 0 <= number <= 255 for number in numbers):
         return None
+    if slash:
+        try:
+            if not 0 <= int(prefix) <= 32:
+                return None
+        except ValueError:
+            return None
+        prefix_text = str(int(prefix))
+    elif len(octets) <= 3:
+        prefix_text = str(8 * len(octets))
+    elif "H" in flags:
+        prefix_text = "32"
+    else:
+        return None
     padded = ".".join(str(number) for number in numbers + [0] * (4 - len(numbers)))
     try:
-        network = ipaddress.ip_network(f"{padded}/{prefix}", strict=False)
+        network = ipaddress.ip_network(f"{padded}/{prefix_text}", strict=False)
     except ValueError:
         return None
     if network.version != 4 or network.prefixlen <= 1:
@@ -262,7 +308,7 @@ def parse_routes(text: str, physical: list[str]) -> list[str]:
         destination, _gateway, flags, interface = parts[:4]
         if interface not in allowed or "G" not in flags or destination == "default":
             continue
-        network = _route_network(destination)
+        network = _route_network(destination, flags)
         if network is not None and network not in found:
             found.append(network)
     return found
@@ -272,8 +318,8 @@ def split_routes(physical: list[str]) -> list[str]:
     try:
         text = subprocess.run(
             ["/usr/sbin/netstat", "-rn", "-f", "inet"],
-            capture_output=True, text=True, timeout=5,
-        ).stdout
+            capture_output=True, timeout=5,
+        ).stdout.decode("utf-8", "replace")
     except Exception:
         return []
     return parse_routes(text, physical)
@@ -385,7 +431,8 @@ def emergency(physical: list[str], tunnels: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def check(state_path: str, rules_path: str, now: float | None = None) -> None:
+def check(state_path: str, rules_path: str, now: float | None = None,
+          fallback: bool = False) -> None:
     """Refuse rules that disagree with the state they were rendered for.
 
     A state that is paused or has no endpoint legitimately passes everything,
@@ -396,7 +443,9 @@ def check(state_path: str, rules_path: str, now: float | None = None) -> None:
     try:
         state = load(state_path)
     except StateError:
-        return  # the applier already fell back to a previous policy
+        if fallback:
+            return
+        raise StateError("state unreadable")
     rules = Path(rules_path).read_text()
     moment = _time.time() if now is None else now
     enforcing = state.armed and bool(state.endpoints) and not state.paused(moment)
@@ -428,6 +477,7 @@ def _main(argv: list[str]) -> int:
     check_cmd = sub.add_parser("check")
     check_cmd.add_argument("--state", required=True)
     check_cmd.add_argument("--rules", required=True)
+    check_cmd.add_argument("--fallback", action="store_true")
 
     args = parser.parse_args(argv)
 
@@ -437,7 +487,8 @@ def _main(argv: list[str]) -> int:
 
     if args.cmd == "check":
         try:
-            check(args.state, args.rules, args.now if hasattr(args, "now") else None)
+            check(args.state, args.rules, args.now if hasattr(args, "now") else None,
+                  fallback=args.fallback)
         except StateError as exc:
             print(exc, file=sys.stderr)
             return 1
@@ -450,9 +501,9 @@ def _main(argv: list[str]) -> int:
         return 0
     try:
         current = load(args.state)
-    except StateError:
-        sys.stdout.write(emergency(physical, tunnels))
-        return 0
+    except StateError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     now = args.now if args.now is not None else time.time()
     split_cidrs = split_routes(physical) if args.split_routes else []
     sys.stdout.write(render(current, now, physical, tunnels, args.lan.split(), split_cidrs))

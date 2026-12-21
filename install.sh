@@ -9,6 +9,7 @@
 # the VPN handshake or the local network.
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 022
 
 PREFIX=/Library/PrivilegedHelperTools
 INSTALL_DIR="$PREFIX/vpnfuse"
@@ -53,6 +54,17 @@ tunnel_route() {
 }
 
 rollback() {
+	if [ "${VPNFUSE_LOCK_HELD:-0}" != "1" ]; then
+		launchctl bootout system "$PLIST" 2>/dev/null || true
+		mkdir -p "$SUPPORT" 2>/dev/null || true
+		python3 "$HERE/lib/statecli.py" --state "$SUPPORT/state.json" lock-exec --timeout 60 /bin/sh "$HERE/install.sh" --rollback-internal "$*"
+		rc=$?
+		if [ "$rc" -ne 0 ]; then
+			pfctl -a "$ANCHOR" -F rules 2>/dev/null || true
+			pfctl -f /etc/pf.conf 2>/dev/null || true
+		fi
+		return "$rc"
+	fi
 	echo "rollback: $*" >&2
 	# Unblock first: every later step may fail, and the machine must already be
 	# reachable when it does.
@@ -74,6 +86,12 @@ rollback() {
 }
 
 uninstall() {
+	if [ "${VPNFUSE_LOCK_HELD:-0}" != "1" ]; then
+		launchctl bootout system "$PLIST" 2>/dev/null || true
+		mkdir -p "$SUPPORT" 2>/dev/null || true
+		python3 "$HERE/lib/statecli.py" --state "$SUPPORT/state.json" lock-exec --timeout 60 /bin/sh "$HERE/install.sh" --uninstall-internal
+		return $?
+	fi
 	launchctl bootout system "$PLIST" 2>/dev/null || true
 	AGENT="/Users/$TARGET_USER/Library/LaunchAgents/com.vpnfuse.menu.plist"
 	if [ -f "$AGENT" ]; then
@@ -96,14 +114,32 @@ uninstall() {
 	echo "removed. system ruleset reloaded from /etc/pf.conf"
 }
 
+case "${1:-}" in
+--rollback-internal)
+	shift
+	VPNFUSE_LOCK_HELD=1
+	rollback "$@"
+	exit $?
+	;;
+--uninstall-internal)
+	VPNFUSE_LOCK_HELD=1
+	uninstall
+	exit $?
+	;;
+esac
+
 if [ "${1:-}" = "--uninstall" ]; then
 	uninstall
-	exit 0
+	exit $?
 fi
 
+install_files() {
 mkdir -p "$SUPPORT" "$INSTALL_DIR"
 chown root:wheel "$SUPPORT" "$INSTALL_DIR"
 chmod 755 "$SUPPORT" "$INSTALL_DIR"
+: >"$SUPPORT/apply.lockfile"
+chown root:wheel "$SUPPORT/apply.lockfile"
+chmod 0600 "$SUPPORT/apply.lockfile"
 : >"$SUPPORT/pf.anchor"
 chown root:wheel "$SUPPORT/pf.anchor"
 chmod 0644 "$SUPPORT/pf.anchor"
@@ -115,7 +151,7 @@ install -m 0644 -o root -g wheel "$HERE/lib/statecli.py" "$INSTALL_DIR/statecli.
 if [ ! -f "$SUPPORT/state.json" ]; then
 	# Atomic: an interrupted write must not leave a half-valid state behind.
 	seed=$(mktemp "$SUPPORT/state.XXXXXX")
-	printf '%s\n' '{"version": 1, "mode": "always", "armed": false, "paused_until": 0, "endpoints": [], "lan_cidrs": []}' >"$seed"
+	printf '%s\n' '{"version": 1, "mode": "always", "armed": false, "paused_until": 0, "endpoints": [], "lan_cidrs": [], "auto_endpoint": true}' >"$seed"
 	chown root:wheel "$seed"
 	chmod 0644 "$seed"
 	mv "$seed" "$SUPPORT/state.json"
@@ -230,16 +266,61 @@ AGENTPLIST
 
 fi
 
+}
+
+case "${1:-}" in
+--install-files)
+	VPNFUSE_LOCK_HELD=1
+	install_files
+	exit 0
+	;;
+esac
+
+# Stop an existing daemon before mutating installed files. The lock is held
+# only for the payload and released before the synchronous helper call.
 launchctl bootout system "$PLIST" 2>/dev/null || true
+mkdir -p "$SUPPORT" "$INSTALL_DIR"
+chown root:wheel "$SUPPORT" "$INSTALL_DIR"
+chmod 755 "$SUPPORT" "$INSTALL_DIR"
+: >"$SUPPORT/apply.lockfile"
+chown root:wheel "$SUPPORT/apply.lockfile"
+chmod 0600 "$SUPPORT/apply.lockfile"
+if ! python3 "$HERE/lib/statecli.py" --state "$SUPPORT/state.json" lock-exec --timeout 60 /bin/sh "$HERE/install.sh" --install-files; then
+	echo "error: could not install files (another apply is busy or installation failed)" >&2
+	exit 1
+fi
+
 killall VPNFuse 2>/dev/null || true
 launchctl bootstrap system "$PLIST"
 trap 'rollback "interrupted during verification"' INT TERM HUP
 
 # Apply synchronously: relying on the daemon's first run made the self-check
-# race it, and a failed check rolled a healthy install back.
-if ! "$PREFIX/com.vpnfuse.apply"; then
-	rollback "applier failed right after install"
+# race it, and a failed check rolled a healthy install back. A busy lock is
+# retried once and never treated as a failed installation.
+HELPER_RC=0
+"$PREFIX/com.vpnfuse.apply" || HELPER_RC=$?
+if [ "$HELPER_RC" -eq 75 ]; then
+	sleep 2
+	HELPER_RC=0
+	"$PREFIX/com.vpnfuse.apply" || HELPER_RC=$?
+fi
+APPLY_DEFERRED=no
+if [ "$HELPER_RC" -eq 75 ]; then
+	APPLY_DEFERRED=yes
+	echo "note: apply is still busy; the daemon will retry on its next run." >&2
+elif [ "$HELPER_RC" -ne 0 ]; then
+	rollback "applier failed right after install (rc $HELPER_RC)"
 	exit 1
+fi
+if [ "$APPLY_DEFERRED" = "yes" ]; then
+	trap - INT TERM HUP
+	exit 0
+fi
+
+if [ -d "$APP" ]; then
+	MENU_INSTALLED=yes
+else
+	MENU_INSTALLED=no
 fi
 
 # --- self-check: never leave the machine behind a policy we did not verify ---
@@ -248,7 +329,14 @@ if ! pfctl -sr 2>/dev/null | grep -q "anchor \"$ANCHOR\""; then
 	rollback "anchor is not attached after install"
 	exit 1
 fi
-if ! python3 "$INSTALL_DIR/statecli.py" --state "$SUPPORT/state.json" status >/dev/null 2>&1; then
+STATUS_RC=0
+STATUS_OUT=$(python3 "$INSTALL_DIR/statecli.py" --state "$SUPPORT/state.json" status 2>&1) || STATUS_RC=$?
+if [ "$STATUS_RC" -eq 2 ]; then
+	echo "warning: state is unreadable; preserved $SUPPORT; run sudo vpnfuse reset to recover" >&2
+	trap - INT TERM HUP
+	exit 0
+fi
+if [ "$STATUS_RC" -ne 0 ]; then
 	rollback "state helper does not run after install"
 	exit 1
 fi

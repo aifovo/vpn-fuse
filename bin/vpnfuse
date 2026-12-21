@@ -16,7 +16,11 @@ usage: vpnfuse <command>
   pause <minutes>        allow direct internet for a while, then enforce again
   resume                 end a pause now
   endpoint <ip:port>     add one VPN server endpoint (/udp for UDP)
+  endpoint --replace <ip:port>  replace the manual endpoint with one value
+  endpoint --auto        return to automatic detection
   endpoint --clear       forget all endpoints
+  mode                   show endpoint ownership: auto or manual
+  reset                  reset unreadable state to safe off defaults (root)
   apply                  re-apply rules after editing state by hand
 
 Commands that change state need sudo.
@@ -26,6 +30,12 @@ EOF
 case "${1:-}" in
 status)
 	python3 "$LIB/statecli.py" --state "$STATE" status
+	;;
+mode)
+	python3 "$LIB/statecli.py" --state "$STATE" mode
+	;;
+reset)
+	exec sudo "$APPLY" --state-cmd reset
 	;;
 apply)
 	exec sudo "$APPLY"

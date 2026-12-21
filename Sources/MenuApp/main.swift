@@ -70,12 +70,36 @@ final class Controller: NSObject, NSApplicationDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private let stateLine = NSMenuItem(title: "…", action: nil, keyEquivalent: "")
+    private let modeLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let hintLine = NSMenuItem(title: t("Включите VPN или выключите защиту", "Connect the VPN or turn protection off"), action: nil, keyEquivalent: "")
     private let serverItem = NSMenuItem(title: t("Задать сервер…", "Set server…"), action: nil, keyEquivalent: "")
     private let serverLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private var autoDetected = false
+    private let autoDetectItem = NSMenuItem(title: t("Определять автоматически", "Detect automatically"), action: nil, keyEquivalent: "")
+    private let pendingLine = NSMenuItem(title: t("Применяется…", "Applying…"), action: nil, keyEquivalent: "")
     private let toggleItem = NSMenuItem(title: t("Включить защиту", "Turn protection on"), action: nil, keyEquivalent: "")
     private let armItem = NSMenuItem(title: t("Автозагрузка", "Start at login"), action: nil, keyEquivalent: "")
+    private var pendingAction = false
+    private var stateUnreadable = false
+    private var currentMode = "manual"
+    private var storedEndpoints: [String] = []
+    private func hostPort(_ value: String) -> String {
+        return value.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? value
+    }
+    private func validEndpoint(_ value: String) -> Bool {
+        let parts = value.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        if parts.count == 2 && !["tcp", "udp"].contains(String(parts[1])) { return false }
+        let hp = String(parts[0]).split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard hp.count == 2 else { return false }
+        let octets = hp[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return false }
+        for octet in octets {
+            let digits = octet.utf8.allSatisfy { (48...57).contains($0) }
+            guard digits, octet.count == 1 || octet.first != "0",
+                  let number = Int(octet), 0...255 ~= number else { return false }
+        }
+        guard let port = Int(hp[1]), 1...65535 ~= port else { return false }
+        return true
+    }
     private let agentPath = ("~/Library/LaunchAgents/com.vpnfuse.menu.plist" as NSString).expandingTildeInPath
     private var timer: Timer?
     private var aboutWindow: NSWindow?
@@ -115,15 +139,23 @@ final class Controller: NSObject, NSApplicationDelegate {
         toggleItem.action = #selector(toggle)
         serverItem.target = self
         serverItem.action = #selector(editServer)
+        autoDetectItem.target = self
+        autoDetectItem.action = #selector(detectAuto)
+        autoDetectItem.isEnabled = false
+        pendingLine.isHidden = true
+        modeLine.isEnabled = false
         armItem.target = self
         armItem.action = #selector(toggleArmOnStart)
 
         menu.addItem(stateLine)
+        menu.addItem(modeLine)
         menu.addItem(toggleItem)
         menu.addItem(.separator())
         menu.addItem(hintLine)
+        menu.addItem(pendingLine)
         menu.addItem(serverLine)
         menu.addItem(serverItem)
+        menu.addItem(autoDetectItem)
         menu.addItem(.separator())
         menu.addItem(armItem)
         menu.addItem(.separator())
@@ -159,10 +191,31 @@ final class Controller: NSObject, NSApplicationDelegate {
     }
 
     private func refresh() {
+        if pendingAction { return }
         let result = run(cli, ["status"])
         let lines = result.output.split(separator: "\n").map(String.init)
         let status = lines.first?.trimmingCharacters(in: .whitespaces) ?? "unknown"
-        let hasEndpoint = lines.count > 1
+        storedEndpoints = Array(lines.dropFirst().map { $0.trimmingCharacters(in: .whitespaces) })
+        let hasEndpoint = !storedEndpoints.isEmpty
+        if result.status != 0 || status.hasPrefix("state unreadable") {
+            stateUnreadable = true
+            configured = false
+            armed = false
+            stateLine.title = t("Состояние не читается", "State unreadable")
+            modeLine.isHidden = true
+            hintLine.isHidden = false
+            hintLine.title = t("Восстановите: sudo vpnfuse reset (см. README или root-лог)", "Recover with: sudo vpnfuse reset (see README or root log)")
+            pendingLine.isHidden = true
+            serverLine.isHidden = true
+            setActionsEnabled(false)
+            statusItem.button?.image = disarmedIcon
+            if previousStatus != "unreadable" {
+                log("state: \(previousStatus) -> unreadable")
+                previousStatus = "unreadable"
+            }
+            return
+        }
+        stateUnreadable = false
         configured = hasEndpoint
 
         switch status {
@@ -191,6 +244,14 @@ final class Controller: NSObject, NSApplicationDelegate {
             stateLine.title = t("Состояние неизвестно", "Unknown state")
             toggleItem.title = t("Включить защиту", "Turn protection on")
         }
+        let modeResult = run(cli, ["mode"])
+        if modeResult.status == 0 {
+            currentMode = modeResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        modeLine.isHidden = false
+        modeLine.title = currentMode == "auto"
+            ? t("Режим: автоопределение", "Mode: automatic")
+            : t("Режим: вручную", "Mode: manual")
         statusItem.button?.image = armed ? armedIcon : disarmedIcon
         statusItem.button?.imagePosition = .imageOnly
         hintLine.isHidden = hasEndpoint && status != "armed (no tunnel)"
@@ -201,8 +262,8 @@ final class Controller: NSObject, NSApplicationDelegate {
         if !hasEndpoint {
             stateLine.title = t("Сервер не задан", "Server not set")
         }
-        if hasEndpoint, let endpoint = lines.dropFirst().first {
-            serverLine.title = t("Сервер: ", "Server: ") + endpoint.trimmingCharacters(in: .whitespaces)
+        if hasEndpoint {
+            serverLine.title = t("Сервер: ", "Server: ") + storedEndpoints.joined(separator: ", ")
             serverItem.title = t("Изменить сервер…", "Change server…")
             serverLine.isHidden = false
         } else {
@@ -212,13 +273,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         hintLine.title = hasEndpoint
             ? t("Включите VPN или выключите защиту", "Connect the VPN or turn protection off")
             : t("Задайте сервер, чтобы включить защиту", "Set a server to enable protection")
-        toggleItem.isEnabled = hasEndpoint
-        if !hasEndpoint, !autoDetected, let detected = detectEndpoint() {
-            autoDetected = true
-            log("auto-detect endpoint \(detected)")
-            apply(["--state-cmd", "endpoint", detected])
-            return
-        }
+        setActionsEnabled(true)
         armItem.state = UserDefaults.standard.bool(forKey: "armOnStart") ? .on : .off
     }
 
@@ -239,22 +294,17 @@ final class Controller: NSObject, NSApplicationDelegate {
         if next { armOnStartIfRequested() }
     }
 
-    private func detectEndpoint() -> String? {
-        // The tunnel holds several sockets to its server, so the most frequent
-        // external peer is the server; a single RU Direct connection is a decoy.
-        let result = run("/usr/sbin/lsof", ["-nP", "-i"])
-        var counts: [String: Int] = [:]
-        for line in result.output.split(separator: "\n") {
-            guard let arrow = line.range(of: "->") else { continue }
-            let remote = line[arrow.upperBound...].split(separator: " ").first.map(String.init) ?? ""
-            guard let colon = remote.lastIndex(of: ":") else { continue }
-            let host = String(remote[..<colon])
-            guard !host.isEmpty, !host.hasPrefix("127."), !host.hasPrefix("10."),
-                  !host.hasPrefix("192.168."), !host.hasPrefix("172."), !host.hasPrefix("169.254."),
-                  !host.contains(":") else { continue }
-            counts[remote, default: 0] += 1
-        }
-        return counts.max { $0.value < $1.value }?.key
+    private func showAlert(_ title: String, _ message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: t("Понятно", "OK"))
+        alert.runModal()
+    }
+
+    @objc private func detectAuto() {
+        if pendingAction { return }
+        apply(["--state-cmd", "endpoint", "--auto"])
     }
 
     @objc private func editServer() {
@@ -268,12 +318,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         field.placeholderString = "203.0.113.10:443"
         field.isEditable = true
         field.isSelectable = true
-        // Prefer what the switch already uses: a fresh scan can name another
-        // server of the same subscription and confuse the user.
-        let stored = run(cli, ["status"]).output
-            .split(separator: "\n").dropFirst().first.map(String.init)?
-            .trimmingCharacters(in: .whitespaces)
-        field.stringValue = stored ?? detectEndpoint() ?? ""
+        field.stringValue = storedEndpoints.first ?? ""
         alert.accessoryView = field
         alert.addButton(withTitle: t("Сохранить", "Save"))
         alert.addButton(withTitle: t("Отмена", "Cancel"))
@@ -283,27 +328,61 @@ final class Controller: NSObject, NSApplicationDelegate {
         field.selectText(nil)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let value = field.stringValue.trimmingCharacters(in: .whitespaces)
-        guard value.range(of: #"^\d{1,3}(\.\d{1,3}){3}:\d{1,5}(/(tcp|udp))?$"#, options: .regularExpression) != nil else {
-            let warn = NSAlert()
-            warn.messageText = t("Не похоже на адрес", "That does not look like an address")
-            warn.informativeText = t(
-                "Нужен формат 203.0.113.10:443 или 203.0.113.10:51820/udp.",
-                "Use the form 203.0.113.10:443 or 203.0.113.10:51820/udp."
+        guard validEndpoint(value) else {
+            showAlert(
+                t("Не похоже на адрес", "That does not look like an address"),
+                t("Нужен формат 203.0.113.10:443 или 203.0.113.10:51820/udp.",
+                  "Use the form 203.0.113.10:443 or 203.0.113.10:51820/udp.")
             )
-            warn.addButton(withTitle: t("Понятно", "OK"))
-            warn.runModal()
             return
         }
-        apply(["--state-cmd", "endpoint", value])
+        let host = hostPort(value)
+        let storedHosts = Set(storedEndpoints.map { hostPort($0) })
+        if !storedHosts.isEmpty && storedHosts == [host] {
+            refresh()
+            return
+        }
+        apply(["--state-cmd", "endpoint", "--replace", value])
+    }
+
+    private func setActionsEnabled(_ enabled: Bool) {
+        toggleItem.isEnabled = enabled && configured && !stateUnreadable
+        serverItem.isEnabled = enabled && !stateUnreadable
+        autoDetectItem.isEnabled = enabled && !stateUnreadable
     }
 
     private func apply(_ args: [String]) {
-        let result = run("/usr/bin/sudo", ["-n", helper] + args)
-        log("action \(args.joined(separator: " ")) -> \(result.status)")
-        refresh()
+        if pendingAction { return }
+        pendingAction = true
+        pendingLine.title = t("Применяется…", "Applying…")
+        pendingLine.isHidden = false
+        setActionsEnabled(false)
+        let argsCopy = args
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = run("/usr/bin/sudo", ["-n", helper] + argsCopy)
+            DispatchQueue.main.async {
+                self.pendingAction = false
+                self.pendingLine.isHidden = true
+                log("action \(argsCopy.joined(separator: " ")) -> \(result.status)")
+                if result.status == 75 {
+                    self.showAlert(
+                        t("Применяется другим процессом", "Another apply is in progress"),
+                        t("Попробуйте ещё раз через несколько секунд.", "Try again in a few seconds.")
+                    )
+                } else if result.status != 0 {
+                    let detail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.showAlert(
+                        t("Не удалось применить изменение", "Could not apply the change"),
+                        detail.isEmpty ? t("Проверьте журнал VPN Fuse.", "Check the VPN Fuse log.") : detail
+                    )
+                }
+                self.refresh()
+            }
+        }
     }
 
     @objc private func toggle() {
+        if pendingAction { return }
         if armed {
             apply(["--state-cmd", "off"])
         } else {

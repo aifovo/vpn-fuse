@@ -6,6 +6,7 @@
 # their anchors there at runtime. A periodic full reload would flush them.
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
 
 log_apply() {
 	printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >&2
@@ -17,14 +18,23 @@ STATE="$SUPPORT/state.json"
 ANCHOR_FILE="$SUPPORT/pf.anchor"
 LAST_GOOD="$SUPPORT/pf.anchor.last"
 TOKEN_FILE="$SUPPORT/pf.token"
-LOCK="$SUPPORT/apply.lock"
 LIB_DIR="/Library/PrivilegedHelperTools/vpnfuse"
 LIB="$LIB_DIR/policy.py"
 SYSTEM_CONF=/etc/pf.conf
 WORK=$(mktemp /tmp/vpnfuse.XXXXXX) || exit 1
 RULESET=$(mktemp /tmp/vpnfuse.ruleset.XXXXXX) || exit 1
-trap 'rc=$?; rm -f "$WORK" "$RULESET"; rmdir "$LOCK" 2>/dev/null || true; if [ "$rc" -ne 0 ]; then log_apply "apply failed rc=$rc"; fi; exit "$rc"' EXIT
+trap 'rc=$?; rm -f "$WORK" "$RULESET"; if [ "$rc" -ne 0 ]; then log_apply "apply failed rc=$rc"; fi; exit "$rc"' EXIT
 trap 'exit 1' HUP INT TERM
+
+# One kernel lock covers state mutation through pf apply. The lock file is
+# opened by statecli.py and inherited by this shell and its children, so a
+# killed coordinator does not release it while a writer is still alive.
+if [ "${1:-}" != "--_locked" ]; then
+	python3 "$LIB_DIR/statecli.py" --state "$STATE" lock-exec --timeout 60 "$0" --_locked "$@"
+	rc=$?
+	exit "$rc"
+fi
+shift
 
 # `vpnfuse` runs state changes through here so one sudo call covers both the
 # state edit and the apply.
@@ -43,11 +53,6 @@ if [ "${1:-}" = "--state-cmd" ]; then
 	set --
 fi
 
-if ! mkdir "$LOCK" 2>/dev/null; then
-	# Another apply is running; it will finish with the same inputs.
-	exit 0
-fi
-
 list_ifaces() {
 	ifconfig -l | tr ' ' '\n' | grep -E "$1" | tr '\n' ' '
 }
@@ -64,8 +69,9 @@ attached() {
 }
 
 # Refresh the allowed server before rendering: the user may switch VPN clients
-# and the stored address would otherwise block the new tunnel.
-python3 "$LIB_DIR/statecli.py" --state "$STATE" refresh-endpoint >/dev/null 2>&1 || true
+# and the stored address would otherwise block the new tunnel. Diagnostics go
+# to stderr (the root log), but a probe failure must not abort the apply.
+python3 "$LIB_DIR/statecli.py" --state "$STATE" refresh-endpoint >/dev/null || true
 STATUS_TEXT=$(python3 "$LIB_DIR/statecli.py" --state "$STATE" status 2>/dev/null | tr '\n' ' ' || true)
 log_apply "state=[${STATUS_TEXT}]"
 
@@ -87,7 +93,13 @@ else
 fi
 
 # Refuse to publish rules that disagree with the state they came from.
-python3 "$LIB" check --state "$STATE" --rules "$WORK" || exit 1
+# A last-good or emergency policy is the explicit fallback for unreadable state.
+CHECK_ARGS=""
+if [ "$RENDER_SOURCE" != "current" ]; then
+	CHECK_ARGS="--fallback"
+fi
+# shellcheck disable=SC2086
+python3 "$LIB" check --state "$STATE" --rules "$WORK" $CHECK_ARGS || exit 1
 
 SPLIT_COUNT=$(python3 -c 'import re, sys
 text = open(sys.argv[1]).read()
