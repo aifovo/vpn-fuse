@@ -276,7 +276,7 @@ def render(state: State, now: float, physical: list[str], tunnels: list[str],
     ]
 
     enforcing = state.enforcing(now) and bool(state.endpoints)
-    split = list(dict.fromkeys(split_cidrs or [])) if enforcing else []
+    split = list(dict.fromkeys(split_cidrs or []))
     if split:
         lines.append("table <vpnfuse_split> { \\")
         for index in range(0, len(split), 8):
@@ -292,21 +292,25 @@ def render(state: State, now: float, physical: list[str], tunnels: list[str],
         lines.append("pass out quick on { %s } all" % " ".join(tunnels))
     lines.append("pass out quick on lo0 all")
 
-    if enforcing:
-        for value in state.endpoints:
-            host, port, proto = _endpoint(value)
-            lines.append(f"pass out quick inet proto {proto} to {host} port {port}")
-        allowed = list(dict.fromkeys(state.lan_cidrs + (extra_lan or [])))
-        for cidr in allowed:
-            lines.append(f"pass out quick inet to {cidr}")
-        # Some clients route part of the traffic through a root-owned helper;
-        # without this the switch blocks every site the client sends directly.
+    # Keep these exceptions identical whether enforcement is on or off. pf
+    # keeps matching states across a reload, so arming must not cut a live
+    # tunnel or a user-space VPN client's server connection.
+    for value in state.endpoints:
+        host, port, proto = _endpoint(value)
+        lines.append(f"pass out quick inet proto {proto} to {host} port {port}")
+    allowed = list(dict.fromkeys(state.lan_cidrs + (extra_lan or [])))
+    for cidr in allowed:
+        lines.append(f"pass out quick inet to {cidr}")
+    # Some clients route part of the traffic through a root-owned helper;
+    # without this the switch blocks every site the client sends directly.
+    for name in physical:
+        lines.append(f"pass out quick on {name} all user root")
+    if split:
         for name in physical:
-            lines.append(f"pass out quick on {name} all user root")
-        if split:
-            for name in physical:
-                lines.append(f"pass out quick on {name} inet to <vpnfuse_split>")
-        lines.extend(_dhcp_rules())
+            lines.append(f"pass out quick on {name} inet to <vpnfuse_split>")
+    lines.extend(_dhcp_rules())
+
+    if enforcing:
         for name in physical:
             lines.append(f"block drop out quick on {name} inet all")
             # Reject rather than drop: a silent drop makes apps wait for the

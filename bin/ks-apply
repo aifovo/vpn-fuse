@@ -144,6 +144,5 @@ if [ "$FLUSH" = "1" ]; then
 fi
 
 # States created before enforcement would keep an old connection alive.
-if [ "$FLUSH" = "1" ]; then
-	pfctl -F states >/dev/null 2>&1 || true
-fi
+# They are tied to the catch-all pass rule removed by arming, so a reload
+# drops them; a global flush would also cut the VPN tunnel itself.
