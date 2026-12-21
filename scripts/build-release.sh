@@ -4,7 +4,7 @@
 set -eu
 PATH=/usr/bin:/bin
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-VERSION=0.1.0
+VERSION=0.1.1
 DIST="$HERE/dist"
 ARCHIVE="VPNFuse-$VERSION.zip"
 
@@ -22,6 +22,8 @@ zip -q -X -MM "$STAGE/$ARCHIVE" \
 	Sources/MenuApp/Resources/ShieldActive@2x.png \
 	Sources/MenuApp/Resources/ShieldInactive.png \
 	Sources/MenuApp/Resources/ShieldInactive@2x.png \
+	Sources/MenuApp/Resources/ShieldError.png \
+	Sources/MenuApp/Resources/ShieldError@2x.png \
 	README.md README.ru.md LICENSE SECURITY.md SECURITY.ru.md \
 	docs/screenshots/menu-en.png docs/screenshots/menu-ru.png
 

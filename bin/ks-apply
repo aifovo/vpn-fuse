@@ -6,20 +6,80 @@
 # their anchors there at runtime. A periodic full reload would flush them.
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+
+log_apply() {
+	printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >&2
+}
 
 ANCHOR=com.vpnfuse
 SUPPORT="/Library/Application Support/VPNFuse"
 STATE="$SUPPORT/state.json"
+APPLY_STATUS="$SUPPORT/apply-status.json"
 ANCHOR_FILE="$SUPPORT/pf.anchor"
 LAST_GOOD="$SUPPORT/pf.anchor.last"
 TOKEN_FILE="$SUPPORT/pf.token"
-LOCK="$SUPPORT/apply.lock"
 LIB_DIR="/Library/PrivilegedHelperTools/vpnfuse"
 LIB="$LIB_DIR/policy.py"
 SYSTEM_CONF=/etc/pf.conf
+
+write_apply_status() {
+	outcome=$1
+	python3 - "$STATE" "$APPLY_STATUS" "$outcome" <<'PY' 2>/dev/null || true
+import hashlib, json, os, sys, tempfile, time
+state_path, record_path, outcome = sys.argv[1:4]
+try:
+    digest = hashlib.sha256(open(state_path, "rb").read()).hexdigest()
+except OSError:
+    raise SystemExit(0)
+data = {
+    "version": 1,
+    "state_digest": digest,
+    "outcome": outcome,
+    "updated_at": time.time(),
+}
+fd, tmp = tempfile.mkstemp(
+    dir=os.path.dirname(record_path), prefix=".apply-status.", suffix=".tmp"
+)
+try:
+    os.fchmod(fd, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, record_path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+}
+
 WORK=$(mktemp /tmp/vpnfuse.XXXXXX) || exit 1
 RULESET=$(mktemp /tmp/vpnfuse.ruleset.XXXXXX) || exit 1
-trap 'rm -f "$WORK" "$RULESET"; rmdir "$LOCK" 2>/dev/null || true' EXIT INT TERM
+APPLY_STARTED=0
+trap 'rc=$?; rm -f "$WORK" "$RULESET"; if [ "$rc" -ne 0 ]; then
+	if [ "${APPLY_STARTED:-0}" = "1" ]; then
+		write_apply_status error || true
+		log_apply "apply failed rc=$rc (unconfirmed)"
+		exit 76
+	fi
+	log_apply "apply failed rc=$rc"
+fi; exit "$rc"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# One kernel lock covers state mutation through pf apply. The lock file is
+# opened by statecli.py and inherited by this shell and its children, so a
+# killed coordinator does not release it while a writer is still alive.
+if [ "${1:-}" != "--_locked" ]; then
+	python3 "$LIB_DIR/statecli.py" --state "$STATE" lock-exec --timeout 60 "$0" --_locked "$@"
+	rc=$?
+	exit "$rc"
+fi
+shift
 
 # `vpnfuse` runs state changes through here so one sudo call covers both the
 # state edit and the apply.
@@ -34,14 +94,13 @@ if [ "${1:-}" = "--state-cmd" ]; then
 		esac
 	done
 	# shellcheck disable=SC2086
-	python3 "$LIB_DIR/statecli.py" --state "$STATE" $STATE_ARGS || exit 1
+	python3 "$LIB_DIR/statecli.py" --state "$STATE" $STATE_ARGS || {
+		rc=$?
+		exit "$rc"
+	}
 	set --
 fi
-
-if ! mkdir "$LOCK" 2>/dev/null; then
-	# Another apply is running; it will finish with the same inputs.
-	exit 0
-fi
+APPLY_STARTED=1
 
 list_ifaces() {
 	ifconfig -l | tr ' ' '\n' | grep -E "$1" | tr '\n' ' '
@@ -52,24 +111,30 @@ TUNS=$(list_ifaces '^utun[0-9]+$')
 # The local subnet is reachable only on this link and must stay usable (SSH to
 # a NAS, printers, screen sharing); it cannot carry traffic to the internet.
 LANS=$(python3 "$LIB" local-subnets --physical "$PHYS" 2>/dev/null || true)
+log_apply "apply start physical=[${PHYS}] tunnels=[${TUNS}] lan=[${LANS}]"
 
 attached() {
 	pfctl -sr 2>/dev/null | grep -q "anchor \"$ANCHOR\""
 }
 
 # Refresh the allowed server before rendering: the user may switch VPN clients
-# and the stored address would otherwise block the new tunnel.
-python3 "$LIB_DIR/statecli.py" --state "$STATE" refresh-endpoint >/dev/null 2>&1 || true
+# and the stored address would otherwise block the new tunnel. Diagnostics go
+# to stderr (the root log), but a probe failure must not abort the apply.
+python3 "$LIB_DIR/statecli.py" --state "$STATE" refresh-endpoint >/dev/null || true
+STATUS_TEXT=$(python3 "$LIB_DIR/statecli.py" --state "$STATE" status 2>/dev/null | tr '\n' ' ' || true)
+log_apply "state=[${STATUS_TEXT}]"
 
 # Choose rules. Corruption must never introduce blocking that did not exist:
 # fall back to the last anchor that rendered, and only use the deny-all
 # emergency when no policy has ever rendered on this machine.
-if python3 "$LIB" render --state "$STATE" --physical "$PHYS" --tunnels "$TUNS" --lan "$LANS" >"$WORK" 2>/dev/null; then
-	:
+if python3 "$LIB" render --state "$STATE" --physical "$PHYS" --tunnels "$TUNS" --lan "$LANS" --split-routes >"$WORK" 2>/dev/null; then
+	RENDER_SOURCE=current
 elif [ -s "$LAST_GOOD" ]; then
+	RENDER_SOURCE=last-good
 	echo "state unreadable; keeping the last applied policy" >&2
 	cp "$LAST_GOOD" "$WORK"
 else
+	RENDER_SOURCE=emergency
 	python3 "$LIB" render --emergency --state "$STATE" --physical "$PHYS" --tunnels "$TUNS" >"$WORK" || {
 		echo "cannot render even an emergency policy" >&2
 		exit 1
@@ -77,15 +142,29 @@ else
 fi
 
 # Refuse to publish rules that disagree with the state they came from.
-python3 "$LIB" check --state "$STATE" --rules "$WORK" || exit 1
+# A last-good or emergency policy is the explicit fallback for unreadable state.
+CHECK_ARGS=""
+if [ "$RENDER_SOURCE" != "current" ]; then
+	CHECK_ARGS="--fallback"
+fi
+# shellcheck disable=SC2086
+python3 "$LIB" check --state "$STATE" --rules "$WORK" $CHECK_ARGS || exit 1
+
+SPLIT_COUNT=$(python3 -c 'import re, sys
+text = open(sys.argv[1]).read()
+block = text.split("table <vpnfuse_split> {", 1)[1].split("}", 1)[0] if "table <vpnfuse_split> {" in text else ""
+print(len(re.findall(r"[0-9]+(?:\.[0-9]+)+/[0-9]+", block)))' "$WORK" 2>/dev/null || echo '?')
+log_apply "policy rendered source=${RENDER_SOURCE} split_routes=${SPLIT_COUNT}"
 
 mv "$WORK" "$ANCHOR_FILE"
 chown root:wheel "$ANCHOR_FILE"
 chmod 0644 "$ANCHOR_FILE"
 
 if attached; then
+	APPLY_MODE=anchor
 	pfctl -a "$ANCHOR" -f "$ANCHOR_FILE"
 else
+	APPLY_MODE=reload
 	cat "$SYSTEM_CONF" >"$RULESET"
 	{
 		printf '\n# vpn-fuse\n'
@@ -95,6 +174,7 @@ else
 	pfctl -n -f "$RULESET" || { echo "generated ruleset does not validate" >&2; exit 1; }
 	pfctl -f "$RULESET" || { echo "pf refused the generated ruleset" >&2; exit 1; }
 fi
+log_apply "policy applied mode=${APPLY_MODE} split_routes=${SPLIT_COUNT}"
 
 if [ ! -s "$TOKEN_FILE" ]; then
 	token=$(pfctl -E 2>/dev/null | awk '/Token/{print $NF}' | tr -d ' ')
@@ -107,24 +187,4 @@ pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -q . || { echo "anchor is empty after 
 cp "$ANCHOR_FILE" "$LAST_GOOD"
 chown root:wheel "$LAST_GOOD"
 chmod 0644 "$LAST_GOOD"
-
-# Arming must not leave a live tunnel without a path: if the default route is
-# a tunnel and nothing loads, the rules just cut the VPN itself. Disarm instead.
-if [ "$FLUSH" = "1" ]; then
-	DEFAULT_NOW=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
-	case "$DEFAULT_NOW" in
-	utun*)
-		if ! curl -fsS -m 6 -o /dev/null https://example.com 2>/dev/null; then
-			python3 "$LIB_DIR/statecli.py" --state "$STATE" off >/dev/null 2>&1 || true
-			pfctl -a "$ANCHOR" -F rules 2>/dev/null || true
-			pfctl -f /etc/pf.conf 2>/dev/null || true
-			echo "armed switch broke the live tunnel; disarmed" >&2
-		fi
-		;;
-	esac
-fi
-
-# States created before enforcement would keep an old connection alive.
-if [ "$FLUSH" = "1" ]; then
-	pfctl -F states >/dev/null 2>&1 || true
-fi
+write_apply_status ok || true
