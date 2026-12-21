@@ -113,6 +113,32 @@ def load(path: str = STATE_PATH) -> State:
         raise StateError(f"cannot read state: {exc}") from exc
 
 
+def _lsof_endpoint(line: str) -> tuple[str, str] | None:
+    if "->" not in line:
+        return None
+    remote = line.split("->", 1)[1].split()[0]
+    if ":" not in remote:
+        return None
+    host, _, port = remote.rpartition(":")
+    if not host or host.startswith(("127.", "10.", "192.168.", "169.254.")):
+        return None
+    if host.startswith("172."):
+        try:
+            second = int(host.split(".")[1])
+        except (IndexError, ValueError):
+            return None
+        if 16 <= second <= 31:
+            return None
+    if ":" in host:
+        return None
+    try:
+        if not 0 < int(port) < 65536:
+            return None
+    except ValueError:
+        return None
+    return remote, "udp" if " UDP " in line else "tcp"
+
+
 def detect_endpoints(text: str) -> list[str]:
     """Pick VPN server endpoints from an `lsof -nP -i` dump (TCP and UDP).
 
@@ -125,31 +151,12 @@ def detect_endpoints(text: str) -> list[str]:
     counts: dict[str, int] = {}
     protocols: dict[str, str] = {}
     for line in text.splitlines():
-        if "->" not in line:
+        parsed = _lsof_endpoint(line)
+        if parsed is None:
             continue
-        remote = line.split("->", 1)[1].split()[0]
-        if ":" not in remote:
-            continue
-        host, _, port = remote.rpartition(":")
-        if not host or host.startswith(("127.", "10.", "192.168.", "169.254.")):
-            continue
-        if host.startswith("172."):
-            try:
-                second = int(host.split(".")[1])
-            except (IndexError, ValueError):
-                continue
-            if 16 <= second <= 31:
-                continue
-        if ":" in host:
-            continue
-        try:
-            if not 0 < int(port) < 65536:
-                continue
-        except ValueError:
-            continue
+        remote, proto = parsed
         counts[remote] = counts.get(remote, 0) + 1
-        if " UDP " in line:
-            protocols[remote] = "udp"
+        protocols[remote] = proto
 
     if not counts:
         return []
@@ -159,7 +166,22 @@ def detect_endpoints(text: str) -> list[str]:
     if counts[best] < 2 and not favourites:
         if protocols.get(best) != "udp" or best.endswith(":53"):
             return []
-    return [best]
+    suffix = "/udp" if protocols.get(best) == "udp" else ""
+    return [best + suffix]
+
+
+def detect_all_endpoints(text: str) -> list[str]:
+    """All external TCP/UDP endpoints from a scoped `lsof` dump."""
+    found: list[str] = []
+    for line in text.splitlines():
+        parsed = _lsof_endpoint(line)
+        if parsed is None:
+            continue
+        remote, proto = parsed
+        endpoint = remote + ("/udp" if proto == "udp" else "")
+        if endpoint not in found:
+            found.append(endpoint)
+    return found
 
 
 def parse_ifconfig(text: str) -> list[str]:

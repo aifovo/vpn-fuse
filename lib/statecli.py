@@ -87,6 +87,28 @@ def parse_extension_processes(text: str) -> list[tuple[str, str]]:
     return entries
 
 
+def parse_all_processes(text: str) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            entries.append((parts[0], parts[1]))
+    return entries
+
+
+def app_bundle_id(executable: str) -> str:
+    match = re.match(r"^(.*\.app)/Contents/", executable)
+    if not match:
+        return ""
+    info = Path(match.group(1)) / "Contents" / "Info.plist"
+    try:
+        data = plistlib.loads(info.read_bytes())
+    except Exception:
+        return ""
+    value = data.get("CFBundleIdentifier")
+    return value if isinstance(value, str) else ""
+
+
 def parse_extension_pids(text: str) -> list[str]:
     return [pid for pid, _executable in parse_extension_processes(text)]
 
@@ -107,18 +129,8 @@ def parse_provider_bundle_id(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def executable_bundle_id(executable: str) -> str:
-    info = Path(executable).parent.parent / "Info.plist"
-    try:
-        data = plistlib.loads(info.read_bytes())
-    except Exception:
-        return ""
-    value = data.get("CFBundleIdentifier")
-    return value if isinstance(value, str) else ""
-
-
 def network_extension_pids() -> tuple[list[str], bool]:
-    """PIDs of running VPN extensions from the system's VPN service list."""
+    """PIDs of running processes belonging to VPN apps from the system list."""
     try:
         process_list = subprocess.run(
             ["/bin/ps", "-axo", "pid=,comm="],
@@ -130,10 +142,10 @@ def network_extension_pids() -> tuple[list[str], bool]:
         ).stdout
     except Exception:
         return [], False
-    entries = parse_extension_processes(process_list)
+    entries = parse_all_processes(process_list)
     service_ids = parse_vpn_service_ids(service_list)
     if not service_ids:
-        return [pid for pid, _executable in entries], False
+        return parse_extension_pids(process_list), False
     providers: set[str] = set()
     for service_id in service_ids:
         try:
@@ -147,15 +159,27 @@ def network_extension_pids() -> tuple[list[str], bool]:
         if provider:
             providers.add(provider)
     if not providers:
-        return [pid for pid, _executable in entries], True
+        return parse_extension_pids(process_list), True
+    wanted_bundles: set[str] = set()
+    for _pid, executable in entries:
+        match = re.match(r"^(.*\.app)/Contents/", executable)
+        if not match:
+            continue
+        bundle_path = match.group(1)
+        bundle_id = app_bundle_id(executable)
+        if bundle_id and any(
+            provider == bundle_id or provider.startswith(bundle_id + ".")
+            for provider in providers
+        ):
+            wanted_bundles.add(bundle_path)
     matched = [
         pid for pid, executable in entries
-        if executable_bundle_id(executable) in providers
+        if any(executable.startswith(bundle + "/Contents/") for bundle in wanted_bundles)
     ]
     return matched, True
 
 
-def lsof_endpoints(pids: list[str]) -> list[str]:
+def lsof_endpoints(pids: list[str], all_endpoints: bool = False) -> list[str]:
     if pids:
         args = ["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(pids), "-i"]
     else:
@@ -166,6 +190,8 @@ def lsof_endpoints(pids: list[str]) -> list[str]:
         ).stdout
     except Exception:
         return []
+    if all_endpoints:
+        return policy.detect_all_endpoints(dump)
     return policy.detect_endpoints(dump)
 
 
@@ -219,11 +245,11 @@ def main(argv: list[str]) -> int:
             return 0
         extension_pids, has_network_extensions = network_extension_pids()
         if has_network_extensions:
-            # A configured VPN extension is idle/disconnected: do not overwrite
-            # its known server with an arbitrary browser connection.
+            # A configured VPN app is idle/disconnected: do not overwrite its
+            # known endpoint with an arbitrary browser connection.
             if not extension_pids:
                 return 0
-            found = lsof_endpoints(extension_pids)
+            found = lsof_endpoints(extension_pids, all_endpoints=True)
             if not found:
                 return 0
         else:
@@ -234,7 +260,7 @@ def main(argv: list[str]) -> int:
             return 0
         current.endpoints = found
         _write(path, current)
-        print(f"endpoint {found[0]}", file=sys.stderr)
+        print(f"endpoint {' '.join(found)}", file=sys.stderr)
         return 0
 
     try:
