@@ -283,14 +283,14 @@ if [ "$ARMED" = "yes" ]; then
 		exit 1
 	fi
 	if tunnel_route; then
-		if ! curl -fsS -m 8 -o /dev/null https://example.com 2>/dev/null; then
+		if ! curl -fsS -4 -m 12 -o /dev/null https://example.com 2>/dev/null; then
 			rollback "armed install left the machine without connectivity"
 			exit 1
 		fi
 	else
 		echo "note: VPN is not connected, so an armed switch leaves no internet until it connects." >&2
 	fi
-elif ! curl -fsS -m 8 -o /dev/null https://example.com 2>/dev/null; then
+elif ! curl -fsS -4 -m 12 -o /dev/null https://example.com 2>/dev/null; then
 	ADDRESS_OK=no
 	if [ -n "$IFACE" ] && ifconfig "$IFACE" 2>/dev/null | grep -q 'inet '; then
 		ADDRESS_OK=yes

@@ -133,7 +133,7 @@ if [ "$FLUSH" = "1" ]; then
 	DEFAULT_NOW=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
 	case "$DEFAULT_NOW" in
 	utun*)
-		if ! curl -fsS -m 6 -o /dev/null https://example.com 2>/dev/null; then
+		if ! curl -fsS -4 -m 12 -o /dev/null https://example.com 2>/dev/null; then
 			python3 "$LIB_DIR/statecli.py" --state "$STATE" off >/dev/null 2>&1 || true
 			pfctl -a "$ANCHOR" -F rules 2>/dev/null || true
 			pfctl -f /etc/pf.conf 2>/dev/null || true
