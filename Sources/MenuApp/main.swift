@@ -150,13 +150,13 @@ final class Controller: NSObject, NSApplicationDelegate {
 
         menu.addItem(stateLine)
         menu.addItem(modeLine)
+        menu.addItem(autoDetectItem)
         menu.addItem(toggleItem)
         menu.addItem(.separator())
         menu.addItem(hintLine)
         menu.addItem(pendingLine)
         menu.addItem(serverLine)
         menu.addItem(serverItem)
-        menu.addItem(autoDetectItem)
         menu.addItem(.separator())
         menu.addItem(armItem)
         menu.addItem(.separator())
@@ -307,7 +307,11 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     @objc private func detectAuto() {
         if pendingAction { return }
-        apply(["--state-cmd", "endpoint", "--auto"])
+        if currentMode == "auto" {
+            apply(["--state-cmd", "endpoint", "--manual"])
+        } else {
+            apply(["--state-cmd", "endpoint", "--auto"])
+        }
     }
 
     @objc private func editServer() {

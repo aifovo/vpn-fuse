@@ -453,6 +453,7 @@ def main(argv: list[str]) -> int:
     endpoint.add_argument("value", nargs="?")
     endpoint.add_argument("--clear", action="store_true")
     endpoint.add_argument("--auto", action="store_true")
+    endpoint.add_argument("--manual", action="store_true")
     endpoint.add_argument("--replace", action="store_true")
 
     lock_cmd = sub.add_parser("lock-exec")
@@ -549,13 +550,22 @@ def main(argv: list[str]) -> int:
         state.armed = True
         state.paused_until = time.time() + args.minutes * 60
     elif args.cmd == "endpoint":
+        modes = sum(bool(flag) for flag in (args.auto, args.manual, args.replace, args.clear))
+        if modes > 1:
+            print("endpoint accepts only one mode flag", file=sys.stderr)
+            return 2
         if args.auto:
-            if args.value or args.clear or args.replace:
+            if args.value:
                 print("endpoint --auto takes no value", file=sys.stderr)
                 return 2
             state.auto_endpoint = True
+        elif args.manual:
+            if args.value:
+                print("endpoint --manual takes no value", file=sys.stderr)
+                return 2
+            state.auto_endpoint = False
         elif args.replace:
-            if not args.value or args.clear:
+            if not args.value:
                 print("endpoint --replace needs a value", file=sys.stderr)
                 return 2
             state.auto_endpoint = False
@@ -568,7 +578,7 @@ def main(argv: list[str]) -> int:
             if args.value not in state.endpoints:
                 state.endpoints.append(args.value)
         else:
-            print("endpoint needs a value, --auto, --replace or --clear", file=sys.stderr)
+            print("endpoint needs a value, --auto, --manual, --replace or --clear", file=sys.stderr)
             return 2
         if not state.endpoints:
             print("warning: no endpoints; the switch will not block anything until one is set", file=sys.stderr)

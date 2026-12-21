@@ -18,6 +18,7 @@ usage: vpnfuse <command>
   endpoint <ip:port>     add one VPN server endpoint (/udp for UDP)
   endpoint --replace <ip:port>  replace the manual endpoint with one value
   endpoint --auto        return to automatic detection
+  endpoint --manual      keep current endpoints and stop auto-refresh
   endpoint --clear       forget all endpoints
   mode                   show endpoint ownership: auto or manual
   reset                  reset unreadable state to safe off defaults (root)

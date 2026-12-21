@@ -104,9 +104,11 @@ state, `Autostart`, `Detect automatically`, `Change server…` and
 ownership is automatic or manual.
 
 - `Autostart` starts the app at login and arms the switch right after launch.
-- `Detect automatically` returns to automatic endpoint refresh. Automatic
-  detection works for verified connected Network Extension providers (app
-  extensions and system extensions); other clients use a manual endpoint.
+- `Detect automatically` toggles automatic endpoint refresh (checked when
+  automatic, unchecked when manual; switching to manual keeps the current
+  endpoints). Automatic detection works for verified connected Network
+  Extension providers (app extensions and system extensions); other clients
+  use a manual endpoint.
 - `Quit` unloads the menu from memory; it comes back at the next login when
   autostart is on, or when the app is launched by hand.
 - Actions do not ask for a password: `/etc/sudoers.d/vpnfuse` allows exactly
@@ -130,6 +132,7 @@ sudo vpnfuse resume     # end a pause
 sudo vpnfuse endpoint 203.0.113.10:443
 sudo vpnfuse endpoint --replace 203.0.113.10:443
 sudo vpnfuse endpoint --auto   # return to automatic detection
+sudo vpnfuse endpoint --manual # keep endpoints, stop automatic refresh
 sudo vpnfuse endpoint --clear
 sudo vpnfuse reset      # reset unreadable state to safe off defaults
 sudo vpnfuse apply      # re-apply rules after editing state by hand
