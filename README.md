@@ -81,8 +81,9 @@ On a fresh install, protection starts off. Open **VPN Fuse** from Applications
 if it isn't already running (after a reinstall the menu opens manually or at the
 next login). Connect your VPN before turning protection on. For a verified
 Network Extension VPN the menu can detect the server with **Detect server
-automatically**; if detection fails or you use another VPN client, use **Set
-server…**/**Change server…** to enter the VPN server address manually.
+automatically**; if detection fails or you use another VPN client, uncheck
+**Detect server automatically** and click the **Server: …** row to enter the
+VPN server address manually.
 
 The installer places a privileged helper and a launchd job, adds an anchor to a
 copy of `/etc/pf.conf` (the system file is not edited) and builds the menu bar
@@ -114,9 +115,10 @@ block, `About VPN Fuse…` and `Quit`.
 - `Detect server automatically` toggles automatic endpoint refresh (checked in
   automatic mode). It works only with verified connected Network Extension
   providers (app extensions and system extensions); other clients use a manual
-  address. In automatic mode with a server already set, `Change server…` is
-  disabled; uncheck automatic detection to change it. In automatic mode with no
-  server, `Set server…` stays enabled and saving switches the mode to manual.
+  address. While it is checked, the `Server: …` row is gray and cannot be
+  clicked. Uncheck it and the row turns white and opens the server dialog when
+  clicked (even when no server is set yet); saving an address switches the mode
+  to manual.
 - `Start at login` launches the menu at login. `Turn protection on at login`
   takes effect only at the next login, does not arm protection when checked,
   and automatically enables `Start at login`; unchecking `Start at login` also

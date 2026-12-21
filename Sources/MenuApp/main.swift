@@ -337,7 +337,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let hintLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let recoveryItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let serverLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let serverItem = NSMenuItem(title: t("Задать сервер…", "Set server…"), action: nil, keyEquivalent: "")
     private let autoDetectItem = NSMenuItem(title: t("Определять сервер автоматически", "Detect server automatically"), action: nil, keyEquivalent: "")
     private let toggleItem = NSMenuItem(title: t("Включить защиту", "Turn protection on"), action: nil, keyEquivalent: "")
     private let startAtLoginItem = NSMenuItem(title: t("Автозагрузка", "Start at login"), action: nil, keyEquivalent: "")
@@ -472,7 +471,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         stateLine.isEnabled = false
         hintLine.isEnabled = false
-        serverLine.isEnabled = false
         stateLine.isHidden = false
         hintLine.isHidden = true
         serverLine.isHidden = false
@@ -481,8 +479,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         recoveryItem.action = #selector(copyRecovery)
         toggleItem.target = self
         toggleItem.action = #selector(toggle)
-        serverItem.target = self
-        serverItem.action = #selector(editServer)
+        serverLine.target = self
+        serverLine.action = #selector(editServer)
         autoDetectItem.target = self
         autoDetectItem.action = #selector(detectAuto)
         startAtLoginItem.target = self
@@ -500,7 +498,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(recoveryItem)
         menu.addItem(.separator())
         menu.addItem(serverLine)
-        menu.addItem(serverItem)
         menu.addItem(autoDetectItem)
         menu.addItem(.separator())
         menu.addItem(startAtLoginItem)
@@ -584,7 +581,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateActionsEnabled() {
         let readable = errorKind == .none && !pendingAction
         toggleItem.isEnabled = readable && canToggleNow
-        serverItem.isEnabled = readable && !(currentMode == "auto" && !storedEndpoints.isEmpty)
+        serverLine.isEnabled = readable && currentMode == "manual"
         autoDetectItem.isEnabled = readable
         startAtLoginItem.isEnabled = !pendingAction
         armAtLoginItem.isEnabled = !pendingAction
@@ -627,7 +624,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         serverLine.isHidden = false
         serverLine.toolTip = nil
         serverLine.setAccessibilityLabel(t("Сервер: недоступен", "Server: unavailable"))
-        serverItem.title = t("Изменить сервер…", "Change server…")
         autoDetectItem.state = .off
         toggleItem.title = t("Включить защиту", "Turn protection on")
         recoveryItem.title = t("Скопировать команду: sudo vpnfuse reset", "Copy command: sudo vpnfuse reset")
@@ -692,12 +688,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let fullList = t("Все серверы: ", "All servers: ") + storedEndpoints.joined(separator: ", ")
             serverLine.toolTip = fullList
             serverLine.setAccessibilityLabel(fullList)
-            serverItem.title = t("Изменить сервер…", "Change server…")
         } else {
             setInfoTitle(serverLine, t("Сервер не задан", "Server not set"))
             serverLine.toolTip = nil
             serverLine.setAccessibilityLabel(t("Сервер не задан", "Server not set"))
-            serverItem.title = t("Задать сервер…", "Set server…")
+        }
+        if currentMode == "auto" {
+            serverLine.setAccessibilityHelp(t("Автоопределение включено; снимите галочку, чтобы изменить сервер.", "Automatic detection is on; uncheck it to change the server."))
+        } else if hasEndpoint {
+            serverLine.setAccessibilityHelp(t("Нажмите, чтобы изменить сервер.", "Click to change the server."))
+        } else {
+            serverLine.setAccessibilityHelp(t("Нажмите, чтобы задать сервер.", "Click to set the server."))
         }
         serverLine.isHidden = false
 
@@ -719,7 +720,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             icon = disarmedIcon
             toggleItem.title = t("Включить защиту", "Turn protection on")
             hintText = currentMode == "auto"
-                ? t("Автоопределение работает только с проверенными Network Extension VPN; задайте сервер вручную.", "Automatic detection works only with verified Network Extension VPNs; set the server manually.")
+                ? t("Автоопределение работает только с проверенными Network Extension VPN; снимите галочку, чтобы задать сервер вручную.", "Automatic detection works only with verified Network Extension VPNs; uncheck it to set the server manually.")
                 : t("Задайте сервер, чтобы включить защиту", "Set a server to enable protection")
         case .armed:
             headerText = t("Защита включена", "Protection on")
@@ -921,7 +922,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func editServer() {
         if pendingAction || errorKind != .none { return }
-        if currentMode == "auto" && !storedEndpoints.isEmpty { return }
+        if currentMode != "manual" { return }
         let stored = storedEndpoints
         var prefill = stored.first ?? ""
         while true {
