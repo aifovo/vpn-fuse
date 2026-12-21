@@ -204,11 +204,11 @@ final class ServerEditor: NSObject, NSTextFieldDelegate {
             : t("Изменить сервер VPN", "Change VPN server")
         window.isReleasedWhenClosed = false
 
-        let titleLabel = NSTextField(labelWithString: t("Адрес сервера VPN", "VPN server address"))
+        let titleLabel = NSTextField(labelWithString: t("Адрес сервера", "Server address"))
         titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         let hintBase = t(
-            "IPv4-адрес и порт, например 203.0.113.10:443. Добавить /tcp или /udp.",
-            "IPv4 address and port, for example 203.0.113.10:443. Add /tcp or /udp."
+            "IPv4-адрес и порт, например 203.0.113.10:443.\nМожно добавить протокол: /tcp или /udp.",
+            "IPv4 address and port, for example 203.0.113.10:443.\nYou can add a protocol: /tcp or /udp."
         )
         let listNote: String
         if storedEndpoints.count > 1 {
@@ -222,7 +222,7 @@ final class ServerEditor: NSObject, NSTextFieldDelegate {
         let hintLabel = NSTextField(labelWithString: hintBase + listNote)
         hintLabel.textColor = .secondaryLabelColor
         hintLabel.font = NSFont.systemFont(ofSize: 11)
-        hintLabel.maximumNumberOfLines = 4
+        hintLabel.maximumNumberOfLines = 5
         hintLabel.lineBreakMode = .byWordWrapping
         hintLabel.preferredMaxLayoutWidth = 380
 
@@ -231,9 +231,9 @@ final class ServerEditor: NSObject, NSTextFieldDelegate {
         field.isEditable = true
         field.isSelectable = true
         field.delegate = self
-        field.setAccessibilityLabel(t("Адрес сервера VPN", "VPN server address"))
+        field.font = NSFont.systemFont(ofSize: 13)
+        field.setAccessibilityLabel(t("Адрес сервера", "Server address"))
         field.translatesAutoresizingMaskIntoConstraints = false
-        field.widthAnchor.constraint(greaterThanOrEqualToConstant: 380).isActive = true
 
         errorLabel.textColor = .systemRed
         errorLabel.font = NSFont.systemFont(ofSize: 11)
@@ -241,34 +241,43 @@ final class ServerEditor: NSObject, NSTextFieldDelegate {
         errorLabel.lineBreakMode = .byWordWrapping
         errorLabel.preferredMaxLayoutWidth = 380
         errorLabel.setAccessibilityLabel(t("Ошибка адреса", "Address error"))
+        errorLabel.translatesAutoresizingMaskIntoConstraints = false
 
         cancelButton.target = self
         cancelButton.action = #selector(cancel)
         cancelButton.keyEquivalent = "\u{1b}"
+        cancelButton.translatesAutoresizingMaskIntoConstraints = false
         saveButton.target = self
         saveButton.action = #selector(save)
         saveButton.keyEquivalent = "\r"
+        saveButton.translatesAutoresizingMaskIntoConstraints = false
 
-        let buttons = NSStackView(views: [cancelButton, saveButton])
-        buttons.orientation = .horizontal
-        buttons.spacing = 10
-        buttons.alignment = .centerY
-
-        let stack = NSStackView(views: [titleLabel, hintLabel, field, errorLabel, buttons])
+        let stack = NSStackView(views: [titleLabel, hintLabel, field, errorLabel])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
         let content = window.contentView!
         content.addSubview(stack)
+        content.addSubview(cancelButton)
+        content.addSubview(saveButton)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
             stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: saveButton.topAnchor, constant: -18),
             hintLabel.widthAnchor.constraint(equalToConstant: 380),
             errorLabel.widthAnchor.constraint(equalToConstant: 380),
+            errorLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+            field.widthAnchor.constraint(equalToConstant: 380),
+            saveButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            saveButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+            cancelButton.trailingAnchor.constraint(equalTo: saveButton.leadingAnchor, constant: -10),
+            cancelButton.centerYAnchor.constraint(equalTo: saveButton.centerYAnchor),
         ])
+        content.layoutSubtreeIfNeeded()
+        let fittedHeight = 18 + stack.fittingSize.height + 18 + saveButton.fittingSize.height + 16
+        window.setContentSize(NSSize(width: 420, height: fittedHeight))
         validateField()
     }
 
